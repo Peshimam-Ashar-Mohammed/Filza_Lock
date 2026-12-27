@@ -122,7 +122,8 @@ public final class DatabaseManager implements AutoCloseable {
             }
 
             List<Migration> migrations = List.of(
-                    new Migration(1, "Initial FilzaLock schema", DatabaseManager::migrationV1)
+                    new Migration(1, "Initial FilzaLock schema", DatabaseManager::migrationV1),
+                    new Migration(2, "Add double-click launcher columns", DatabaseManager::migrationV2)
             );
 
             for (Migration m : migrations) {
@@ -230,6 +231,14 @@ public final class DatabaseManager implements AutoCloseable {
                         value TEXT NOT NULL
                     )
                     """);
+        }
+    }
+
+    private static void migrationV2(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            st.execute("ALTER TABLE protected_items ADD COLUMN original_path TEXT");
+            st.execute("ALTER TABLE protected_items ADD COLUMN launcher_path TEXT");
+            st.execute("CREATE INDEX IF NOT EXISTS idx_items_original_path ON protected_items(original_path)");
         }
     }
 

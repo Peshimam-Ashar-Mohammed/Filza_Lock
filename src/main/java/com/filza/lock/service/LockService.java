@@ -91,6 +91,16 @@ public final class LockService {
             char[] confirmPassword,
             String optionalRecoveryKey
     ) {
+        return lockNewItem(rawPath, password, confirmPassword, optionalRecoveryKey, false);
+    }
+
+    public OperationResult lockNewItem(
+            Path rawPath,
+            char[] password,
+            char[] confirmPassword,
+            String optionalRecoveryKey,
+            boolean enableDoubleClickLauncher
+    ) {
         try {
             String validation = PasswordPolicy.validate(password, confirmPassword);
             if (validation != null) {
@@ -139,14 +149,27 @@ public final class LockService {
                     hasRec = true;
                 }
 
+                boolean useLauncher = enableDoubleClickLauncher && WindowsFilesystemUtil.isWindows()
+                        && path.getParent() != null;
+                Path originalPath = path;
+                Path targetPath = path;
+                Path launcherPath = null;
+                if (useLauncher) {
+                    targetPath = com.filza.lock.windows.WindowsShortcutService.resolveBackingPath(originalPath);
+                    launcherPath = com.filza.lock.windows.WindowsShortcutService.resolveLauncherPath(originalPath);
+                    if (Files.exists(launcherPath, LinkOption.NOFOLLOW_LINKS)) {
+                        return OperationResult.fail("A shortcut already exists at: " + launcherPath.getFileName());
+                    }
+                }
+
                 Instant now = Instant.now();
-                String itemName = path.getFileName() != null ? path.getFileName().toString() : path.toString();
+                String itemName = originalPath.getFileName() != null ? originalPath.getFileName().toString() : originalPath.toString();
 
                 // Step 2: Persist PENDING_LOCK record with full original snapshot first (crash safety!)
                 ProtectedItem pending = new ProtectedItem(
                         UUID.randomUUID().toString(),
                         itemName,
-                        path.toString(),
+                        targetPath.toString(),
                         isDir ? ItemType.FOLDER : ItemType.FILE,
                         ProtectionMode.STANDARD_LOCK,
                         LockStatus.PENDING_LOCK,
@@ -162,36 +185,61 @@ public final class LockService {
                         null,
                         now,
                         modified,
-                        now
+                        now,
+                        useLauncher ? originalPath.toString() : null,
+                        useLauncher ? launcherPath.toString() : null
                 );
                 repository.insert(pending);
 
-                // Step 3: Apply restrictive ACL and verify
+                // Step 3: Optionally set up Double-Click PIN Launcher (.lnk) + hidden backing path, then apply ACL
+                boolean renamed = false;
+                boolean shortcutCreated = false;
                 try {
-                    protectionProvider.applyRestrictiveAcl(path, isDir, snapshot);
-                    boolean verified = protectionProvider.verifyLocked(path, isDir, snapshot);
+                    if (useLauncher) {
+                        Files.move(originalPath, targetPath);
+                        renamed = true;
+                        com.filza.lock.windows.WindowsShortcutService.createDoubleClickLauncher(
+                                launcherPath, targetPath, itemName);
+                        shortcutCreated = true;
+                        com.filza.lock.windows.WindowsShortcutService.setHiddenSystem(targetPath, true);
+                    }
+
+                    protectionProvider.applyRestrictiveAcl(targetPath, isDir, snapshot);
+                    boolean verified = protectionProvider.verifyLocked(targetPath, isDir, snapshot);
                     if (!verified) {
-                        // Roll back immediately so we never leave inconsistent permissions
-                        protectionProvider.restoreSnapshot(path, snapshot);
-                        repository.deleteById(pending.id());
-                        return OperationResult.fail("Lock verification failed. Original permissions were restored.");
+                        throw new WindowsProtectionException("Lock verification failed.");
                     }
 
                     ProtectedItem locked = pending.withStatus(LockStatus.LOCKED, null, Instant.now());
                     repository.update(locked);
-                    activityLog.record(ActivityEventType.ITEM_PROTECTED, locked.name(), locked.path(), "SUCCESS",
-                            "Standard Lock applied and verified on " + fsInfo.filesystemName() + ".");
-                    return OperationResult.ok("Protected \"" + locked.name() + "\" with Standard Lock.", locked);
+                    activityLog.record(ActivityEventType.ITEM_PROTECTED, locked.name(), locked.displayPath(), "SUCCESS",
+                            useLauncher
+                                    ? "Standard Lock + Double-Click PIN Launcher applied on " + fsInfo.filesystemName() + "."
+                                    : "Standard Lock applied and verified on " + fsInfo.filesystemName() + ".");
+                    String msg = useLauncher
+                            ? "Protected \"" + locked.name() + "\". Double-click it in Explorer to enter your PIN."
+                            : "Protected \"" + locked.name() + "\" with Standard Lock.";
+                    return OperationResult.ok(msg, locked);
                 } catch (Exception ex) {
-                    log.error("Failed applying lock to {}: {}", path, ex.getMessage());
+                    log.error("Failed applying lock to {}: {}", originalPath, ex.getMessage());
                     try {
-                        protectionProvider.restoreSnapshot(path, snapshot);
+                        if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                            protectionProvider.restoreSnapshot(targetPath, snapshot);
+                        }
+                        if (shortcutCreated) {
+                            com.filza.lock.windows.WindowsShortcutService.deleteLauncherQuietly(launcherPath);
+                        }
+                        if (renamed && Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)
+                                && !Files.exists(originalPath, LinkOption.NOFOLLOW_LINKS)) {
+                            com.filza.lock.windows.WindowsShortcutService.setHiddenSystem(targetPath, false);
+                            Files.move(targetPath, originalPath);
+                        }
                     } catch (Exception restoreEx) {
-                        log.error("Rollback failed for {}: {}", path, restoreEx.getMessage());
+                        log.error("Rollback failed for {}: {}", originalPath, restoreEx.getMessage());
                         ProtectedItem errItem = pending.withStatus(LockStatus.ERROR,
                                 "Lock and automatic rollback failed: " + restoreEx.getMessage(), Instant.now());
                         repository.update(errItem);
-                        activityLog.record(ActivityEventType.RESTORATION_FAILED, pending.name(), pending.path(),
+                        activityLog.record(ActivityEventType.RESTORATION_FAILED, pending.name(), pending.displayPath(),
                                 "ERROR", "Rollback failed after lock error.");
                         return OperationResult.fail("Lock failed and rollback needs attention: " + restoreEx.getMessage(), errItem);
                     }
@@ -202,6 +250,88 @@ public final class LockService {
         } finally {
             SensitiveData.wipe(password);
             SensitiveData.wipe(confirmPassword);
+        }
+    }
+
+    /**
+     * Upgrades an existing Standard Lock item (like an already-locked folder) to have a Windows
+     * double-click .lnk PIN launcher so double-clicking it opens FilzaLock's PIN prompt.
+     */
+    public OperationResult enableDoubleClickLauncher(String itemId, char[] itemPassword) {
+        try {
+            synchronized (operationLock) {
+                ProtectedItem item = repository.findById(itemId).orElse(null);
+                if (item == null) return OperationResult.fail("Item not found.");
+                if (item.hasDoubleClickLauncher()) {
+                    return OperationResult.ok("Double-Click PIN Launcher is already enabled for \"" + item.name() + "\".", item);
+                }
+                if (!WindowsFilesystemUtil.isWindows()) {
+                    return OperationResult.fail("Double-Click PIN Launchers are only supported on Windows.");
+                }
+                if (!hasher.verify(itemPassword, item.passwordVerifier())) {
+                    activityLog.record(ActivityEventType.ITEM_UNLOCK_FAILED, item.name(), item.displayPath(), "DENIED",
+                            "Incorrect PIN/password while enabling Double-Click Launcher.");
+                    return OperationResult.fail("Incorrect PIN / password.");
+                }
+
+                Path originalPath = Paths.get(item.path()).toAbsolutePath().normalize();
+                if (!Files.exists(originalPath, LinkOption.NOFOLLOW_LINKS) || originalPath.getParent() == null) {
+                    return OperationResult.fail("Target path does not exist or cannot host a launcher: " + originalPath);
+                }
+
+                Path backingPath = com.filza.lock.windows.WindowsShortcutService.resolveBackingPath(originalPath);
+                Path launcherPath = com.filza.lock.windows.WindowsShortcutService.resolveLauncherPath(originalPath);
+                if (Files.exists(launcherPath, LinkOption.NOFOLLOW_LINKS)) {
+                    return OperationResult.fail("A shortcut already exists at: " + launcherPath.getFileName());
+                }
+
+                AclSnapshot snapshot = toSnapshot(item);
+                boolean isDir = item.itemType() == ItemType.FOLDER;
+                boolean wasLocked = item.status() != LockStatus.UNLOCKED;
+                boolean renamed = false;
+                boolean shortcutCreated = false;
+
+                try {
+                    if (wasLocked) {
+                        protectionProvider.restoreSnapshot(originalPath, snapshot);
+                    }
+                    Files.move(originalPath, backingPath);
+                    renamed = true;
+                    com.filza.lock.windows.WindowsShortcutService.createDoubleClickLauncher(
+                            launcherPath, backingPath, item.name());
+                    shortcutCreated = true;
+                    com.filza.lock.windows.WindowsShortcutService.setHiddenSystem(backingPath, true);
+
+                    if (wasLocked) {
+                        protectionProvider.applyRestrictiveAcl(backingPath, isDir, snapshot);
+                    }
+
+                    ProtectedItem updated = item.withLauncher(
+                            backingPath.toString(), originalPath.toString(), launcherPath.toString(), Instant.now());
+                    repository.update(updated);
+                    activityLog.record(ActivityEventType.ITEM_PROTECTED, updated.name(), updated.displayPath(), "SUCCESS",
+                            "Enabled Double-Click PIN Launcher.");
+                    return OperationResult.ok(
+                            "Double-Click PIN Launcher enabled for \"" + updated.name() + "\"!\nDouble-click it in Explorer to enter your PIN.",
+                            updated);
+                } catch (Exception ex) {
+                    try {
+                        if (shortcutCreated) com.filza.lock.windows.WindowsShortcutService.deleteLauncherQuietly(launcherPath);
+                        if (renamed && Files.exists(backingPath, LinkOption.NOFOLLOW_LINKS)) {
+                            protectionProvider.restoreSnapshot(backingPath, snapshot);
+                            com.filza.lock.windows.WindowsShortcutService.setHiddenSystem(backingPath, false);
+                            Files.move(backingPath, originalPath);
+                        }
+                        if (wasLocked && Files.exists(originalPath, LinkOption.NOFOLLOW_LINKS)) {
+                            protectionProvider.applyRestrictiveAcl(originalPath, isDir, snapshot);
+                        }
+                    } catch (Exception ignored) {}
+                    return OperationResult.fail("Could not enable Double-Click PIN Launcher: " + ex.getMessage()
+                            + "\nClose any open windows showing this folder and try again.");
+                }
+            }
+        } finally {
+            SensitiveData.wipe(itemPassword);
         }
     }
 
@@ -495,9 +625,15 @@ public final class LockService {
                     }
                 }
 
+                // If item uses a Double-Click PIN Launcher, restore original name/attributes and remove .lnk
+                String restoreErr = restoreLauncherIfPresent(item, path);
+                if (restoreErr != null) {
+                    return OperationResult.fail(restoreErr + " Record retained for safety.");
+                }
+
                 repository.deleteById(itemId);
-                activityLog.record(ActivityEventType.PROTECTION_REMOVED, item.name(), item.path(), "SUCCESS",
-                        "Original permissions restored and item removed from protection. Data preserved.");
+                activityLog.record(ActivityEventType.PROTECTION_REMOVED, item.name(), item.displayPath(), "SUCCESS",
+                        "Original permissions and location restored. Data preserved.");
                 return OperationResult.ok("Protection removed from \"" + item.name() + "\". Original files preserved.", item);
             }
         } finally {
@@ -519,21 +655,50 @@ public final class LockService {
                 return OperationResult.ok("Already unlocked and accessible.", item);
             }
             try {
-                protectionProvider.restoreSnapshot(path, toSnapshot(item));
+                if (item.status() != LockStatus.UNLOCKED) {
+                    protectionProvider.restoreSnapshot(path, toSnapshot(item));
+                }
                 boolean ok = protectionProvider.verifyAccessible(path, item.itemType() == ItemType.FOLDER);
                 if (!ok) {
                     return OperationResult.fail("ACL restored but verification failed.", item);
                 }
-                ProtectedItem updated = item.withStatus(LockStatus.UNLOCKED, null, Instant.now());
+                String launcherErr = restoreLauncherIfPresent(item, path);
+                if (launcherErr != null) {
+                    return OperationResult.fail(launcherErr, item);
+                }
+                ProtectedItem updated = item.hasDoubleClickLauncher()
+                        ? item.withLauncher(item.originalPath(), null, null, Instant.now())
+                              .withStatus(LockStatus.UNLOCKED, null, Instant.now())
+                        : item.withStatus(LockStatus.UNLOCKED, null, Instant.now());
                 repository.update(updated);
-                activityLog.record(ActivityEventType.RESTORATION_COMPLETED, item.name(), item.path(), "SUCCESS",
+                activityLog.record(ActivityEventType.RESTORATION_COMPLETED, item.name(), item.displayPath(), "SUCCESS",
                         "Restored during uninstall preparation.");
                 return OperationResult.ok("Restored and verified accessible.", updated);
             } catch (Exception ex) {
-                activityLog.record(ActivityEventType.RESTORATION_FAILED, item.name(), item.path(), "ERROR",
+                activityLog.record(ActivityEventType.RESTORATION_FAILED, item.name(), item.displayPath(), "ERROR",
                         ex.getMessage());
                 return OperationResult.fail("Restoration failed: " + ex.getMessage(), item);
             }
+        }
+    }
+
+    private String restoreLauncherIfPresent(ProtectedItem item, Path backingPath) {
+        if (!item.hasDoubleClickLauncher()) return null;
+        try {
+            Path originalPath = Paths.get(item.originalPath()).toAbsolutePath().normalize();
+            Path launcherPath = Paths.get(item.launcherPath()).toAbsolutePath().normalize();
+            if (Files.exists(backingPath, LinkOption.NOFOLLOW_LINKS)) {
+                com.filza.lock.windows.WindowsShortcutService.setHiddenSystem(backingPath, false);
+                if (!Files.exists(originalPath, LinkOption.NOFOLLOW_LINKS)) {
+                    Files.move(backingPath, originalPath);
+                } else {
+                    return "Cannot restore original name because another file/folder already exists at: " + originalPath;
+                }
+            }
+            com.filza.lock.windows.WindowsShortcutService.deleteLauncherQuietly(launcherPath);
+            return null;
+        } catch (IOException ex) {
+            return "Could not restore original path/shortcut: " + ex.getMessage();
         }
     }
 

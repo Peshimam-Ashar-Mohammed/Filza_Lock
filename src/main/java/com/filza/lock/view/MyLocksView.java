@@ -259,7 +259,7 @@ public final class MyLocksView extends BorderPane {
         TableColumn<ProtectedItem, String> pathCol = new TableColumn<>("Location");
         pathCol.setMinWidth(110);
         pathCol.setPrefWidth(160);
-        pathCol.setCellValueFactory(cd -> new SimpleStringProperty(FormatUtils.truncateMiddle(cd.getValue().path(), 32)));
+        pathCol.setCellValueFactory(cd -> new SimpleStringProperty(FormatUtils.truncateMiddle(cd.getValue().displayPath(), 32)));
         pathCol.setCellFactory(col -> new TableCell<>() {
             @Override
             protected void updateItem(String text, boolean empty) {
@@ -272,7 +272,7 @@ public final class MyLocksView extends BorderPane {
                     setStyle("-fx-font-family: 'Consolas', monospace; -fx-font-size: 11px; -fx-text-fill: #A69BAD;");
                     ProtectedItem rowItem = getTableRow() != null ? getTableRow().getItem() : null;
                     if (rowItem != null) {
-                        setTooltip(new Tooltip(rowItem.path()));
+                        setTooltip(new Tooltip(rowItem.displayPath()));
                     }
                 }
             }
@@ -351,6 +351,12 @@ public final class MyLocksView extends BorderPane {
         recover.setDisable(!item.hasRecoveryKey());
         recover.setOnAction(e -> showRecoverDialog(ctx, getScene().getWindow(), item, this::refresh));
 
+        MenuItem enableLauncher = new MenuItem(item.hasDoubleClickLauncher()
+                ? "Double-Click PIN Prompt: Active"
+                : "Enable Double-Click PIN Prompt (.lnk)");
+        enableLauncher.setDisable(item.hasDoubleClickLauncher());
+        enableLauncher.setOnAction(e -> showEnableLauncherDialog(item));
+
         MenuItem permUnlock = new MenuItem("Permanent Unlock (Remove Protection)");
         permUnlock.setOnAction(e -> showPermanentUnlockDialog(ctx, getScene().getWindow(), item, this::refresh));
 
@@ -365,7 +371,7 @@ public final class MyLocksView extends BorderPane {
             }
         });
 
-        menu.getItems().addAll(viewItem, toggle, details, changePw, recover, new SeparatorMenuItem(), permUnlock, removeList);
+        menu.getItems().addAll(viewItem, toggle, enableLauncher, details, changePw, recover, new SeparatorMenuItem(), permUnlock, removeList);
         menu.show(anchor, javafx.geometry.Side.BOTTOM, 0, 4);
     }
 
@@ -381,6 +387,7 @@ public final class MyLocksView extends BorderPane {
         List<ProtectedItem> filtered = all.stream().filter(item -> {
             if (!q.isEmpty()) {
                 boolean match = item.name().toLowerCase(Locale.ROOT).contains(q)
+                        || item.displayPath().toLowerCase(Locale.ROOT).contains(q)
                         || item.path().toLowerCase(Locale.ROOT).contains(q);
                 if (!match) return false;
             }
@@ -771,6 +778,69 @@ public final class MyLocksView extends BorderPane {
         d.show();
     }
 
+    private void showEnableLauncherDialog(ProtectedItem item) {
+        Stage d = modalStage("Enable Double-Click PIN — " + item.name(), 480, 300);
+        VBox box = new VBox(12);
+        box.getStyleClass().add("app-root");
+        box.setPadding(new Insets(24));
+
+        Label title = new Label("Enable Double-Click PIN Prompt");
+        title.setStyle("-fx-font-size: 16px; -fx-font-weight: bold; -fx-text-fill: #F2EDF8;");
+        Label desc = new Label(
+                "Replaces Windows 'Access Denied' when double-clicking \"" + item.name() + "\" with a FilzaLock padlock shortcut that prompts for your PIN, opens the item, and relocks when done.\n\nClose any open windows inside this folder before proceeding."
+        );
+        desc.setWrapText(true);
+        desc.setStyle("-fx-text-fill: #A69BAD; -fx-font-size: 12px;");
+
+        Controls.SecretInput pw = new Controls.SecretInput("Enter item PIN or password to confirm");
+        Label err = new Label();
+        err.setWrapText(true);
+        err.setStyle("-fx-text-fill: #E98B9C; -fx-font-size: 12px;");
+
+        HBox btns = new HBox(10);
+        btns.setAlignment(Pos.CENTER_RIGHT);
+        Button cancel = new Button("Cancel");
+        cancel.getStyleClass().add("btn-secondary");
+        cancel.setOnAction(e -> d.close());
+        Button enable = new Button("Enable PIN Launcher");
+        enable.getStyleClass().add("btn-primary");
+        Runnable run = () -> {
+            char[] c = pw.getChars();
+            enable.setDisable(true);
+            enable.setText("Setting up...");
+            ctx.getBackgroundExecutor().submit(() -> {
+                try {
+                    LockService.OperationResult res = ctx.getLockService().enableDoubleClickLauncher(item.id(), c);
+                    Platform.runLater(() -> {
+                        if (res.success()) {
+                            d.close();
+                            refresh();
+                            Controls.showInfo(getScene().getWindow(), "Enabled", "Double-Click PIN Active", res.message());
+                        } else {
+                            enable.setDisable(false);
+                            enable.setText("Enable PIN Launcher");
+                            err.setText(res.message());
+                            pw.clear();
+                        }
+                    });
+                } catch (Throwable t) {
+                    Platform.runLater(() -> {
+                        enable.setDisable(false);
+                        enable.setText("Enable PIN Launcher");
+                        err.setText("Error: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                    });
+                }
+            });
+        };
+        enable.setOnAction(e -> run.run());
+        pw.setOnAction(e -> run.run());
+        btns.getChildren().addAll(cancel, enable);
+        box.getChildren().addAll(title, desc, pw, err, btns);
+        d.setScene(styledScene(box, 480, 310));
+        d.show();
+        Platform.runLater(pw::focusInput);
+    }
+
     private void showDetailsDialog(ProtectedItem item) {
         Stage d = modalStage("Item Details — " + item.name(), 540, 400);
         VBox box = new VBox(12);
@@ -784,7 +854,9 @@ public final class MyLocksView extends BorderPane {
                 "Type: " + item.itemType().getDisplayName() + "\n"
                         + "Protection Mode: " + item.protectionMode().getDisplayName() + "\n"
                         + "Status: " + (item.status() == LockStatus.UNLOCKED ? "Unlocked (Viewing)" : item.status().getDisplayName()) + "\n"
-                        + "Path: " + item.path() + "\n"
+                        + "Display Path: " + item.displayPath() + "\n"
+                        + "Backing Path: " + item.path() + "\n"
+                        + "Double-Click PIN Launcher: " + (item.hasDoubleClickLauncher() ? "Active (" + item.launcherPath() + ")" : "Not enabled") + "\n"
                         + "Size: " + FormatUtils.formatBytes(item.sizeBytes()) + "\n"
                         + "Filesystem: " + (item.filesystem() != null ? item.filesystem() : "Unknown") + "\n"
                         + "Owner SID: " + (item.ownerSid() != null ? item.ownerSid() : "Unknown") + "\n"

@@ -28,8 +28,9 @@ public final class ProtectedItemRepository {
                         id, name, path, item_type, protection_mode, status, size_bytes,
                         password_verifier, recovery_key_verifier, has_recovery_key,
                         original_sddl, owner_sid, inheritance_protected, user_sid, filesystem,
-                        last_error, created_at, last_modified_at, last_status_changed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        last_error, created_at, last_modified_at, last_status_changed_at,
+                        original_path, launcher_path
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """)) {
                 bind(ps, item);
                 ps.executeUpdate();
@@ -44,7 +45,8 @@ public final class ProtectedItemRepository {
                         name = ?, path = ?, item_type = ?, protection_mode = ?, status = ?, size_bytes = ?,
                         password_verifier = ?, recovery_key_verifier = ?, has_recovery_key = ?,
                         original_sddl = ?, owner_sid = ?, inheritance_protected = ?, user_sid = ?, filesystem = ?,
-                        last_error = ?, created_at = ?, last_modified_at = ?, last_status_changed_at = ?
+                        last_error = ?, created_at = ?, last_modified_at = ?, last_status_changed_at = ?,
+                        original_path = ?, launcher_path = ?
                     WHERE id = ?
                     """)) {
                 ps.setString(1, item.name());
@@ -65,7 +67,9 @@ public final class ProtectedItemRepository {
                 ps.setLong(16, item.createdAt().toEpochMilli());
                 ps.setLong(17, item.lastModifiedAt().toEpochMilli());
                 ps.setLong(18, item.lastStatusChangedAt().toEpochMilli());
-                ps.setString(19, item.id());
+                setNullableString(ps, 19, item.originalPath());
+                setNullableString(ps, 20, item.launcherPath());
+                ps.setString(21, item.id());
                 ps.executeUpdate();
             }
         });
@@ -94,8 +98,10 @@ public final class ProtectedItemRepository {
     public Optional<ProtectedItem> findByPathIgnoreCase(String path) {
         return db.query(conn -> {
             try (PreparedStatement ps = conn.prepareStatement(
-                    "SELECT * FROM protected_items WHERE LOWER(path) = LOWER(?)")) {
+                    "SELECT * FROM protected_items WHERE LOWER(path) = LOWER(?) OR LOWER(COALESCE(original_path,'')) = LOWER(?) OR LOWER(COALESCE(launcher_path,'')) = LOWER(?)")) {
                 ps.setString(1, path);
+                ps.setString(2, path);
+                ps.setString(3, path);
                 try (ResultSet rs = ps.executeQuery()) {
                     return rs.next() ? Optional.of(map(rs)) : Optional.empty();
                 }
@@ -154,6 +160,8 @@ public final class ProtectedItemRepository {
         ps.setLong(17, item.createdAt().toEpochMilli());
         ps.setLong(18, item.lastModifiedAt().toEpochMilli());
         ps.setLong(19, item.lastStatusChangedAt().toEpochMilli());
+        setNullableString(ps, 20, item.originalPath());
+        setNullableString(ps, 21, item.launcherPath());
     }
 
     private static ProtectedItem map(ResultSet rs) throws SQLException {
@@ -176,7 +184,9 @@ public final class ProtectedItemRepository {
                 rs.getString("last_error"),
                 Instant.ofEpochMilli(rs.getLong("created_at")),
                 Instant.ofEpochMilli(rs.getLong("last_modified_at")),
-                Instant.ofEpochMilli(rs.getLong("last_status_changed_at"))
+                Instant.ofEpochMilli(rs.getLong("last_status_changed_at")),
+                rs.getString("original_path"),
+                rs.getString("launcher_path")
         );
     }
 

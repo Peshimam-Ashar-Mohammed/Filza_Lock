@@ -250,6 +250,20 @@ public final class LockItemDialog {
             SensitiveData.wipe(c);
         });
 
+        CheckBox launcherCheck = new CheckBox("Enable Double-Click PIN Prompt (recommended on Windows)");
+        launcherCheck.setSelected(com.filza.lock.windows.WindowsFilesystemUtil.isWindows());
+        launcherCheck.setVisible(com.filza.lock.windows.WindowsFilesystemUtil.isWindows());
+        launcherCheck.setManaged(com.filza.lock.windows.WindowsFilesystemUtil.isWindows());
+
+        Label launcherHint = new Label(
+                "Creates a FilzaLock padlock shortcut so double-clicking opens the PIN prompt instead of Windows 'Access Denied'. "
+                        + "The real folder stays on the same drive with NTFS ACLs and is restored atomically on Permanent Unlock."
+        );
+        launcherHint.setWrapText(true);
+        launcherHint.setStyle("-fx-text-fill: #A69BAD; -fx-font-size: 11.2px;");
+        launcherHint.visibleProperty().bind(launcherCheck.selectedProperty());
+        launcherHint.managedProperty().bind(launcherCheck.selectedProperty());
+
         String itemRecoveryKey = ctx.getAuthService().generateNewRecoveryKey();
         CheckBox recCheck = new CheckBox("Generate and attach an item-specific recovery key");
         recCheck.setSelected(true);
@@ -304,11 +318,13 @@ public final class LockItemDialog {
                 return;
             }
             String rk = recCheck.isSelected() ? itemRecoveryKey : null;
+            boolean useLauncher = launcherCheck.isSelected();
             lockBtn.setDisable(true);
-            lockBtn.setText("Applying ACL...");
+            lockBtn.setText("Applying Lock...");
             ctx.getBackgroundExecutor().submit(() -> {
                 try {
-                    LockService.OperationResult res = ctx.getLockService().lockNewItem(selectedPath, a, b, rk);
+                    LockService.OperationResult res = ctx.getLockService()
+                            .lockNewItem(selectedPath, a, b, rk, useLauncher);
                     Platform.runLater(() -> {
                         if (res.success()) {
                             if (onItemAdded != null) onItemAdded.run();
@@ -339,7 +355,8 @@ public final class LockItemDialog {
         });
 
         footer.getChildren().addAll(backBtn, sp, lockBtn);
-        root.getChildren().addAll(title, pathLbl, pw1, pw2, meter, recCheck, recBox, notice, errLbl, footer);
+        root.getChildren().addAll(title, pathLbl, pw1, pw2, meter, launcherCheck, launcherHint, recCheck, recBox, notice, errLbl, footer);
+        stage.setHeight(590);
         Platform.runLater(pw1::focusInput);
     }
 

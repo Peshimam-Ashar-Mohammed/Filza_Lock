@@ -196,9 +196,9 @@ public final class DashboardView extends ScrollPane {
 
                 boolean isDir = item.itemType() == ItemType.FOLDER;
                 VBox meta = new VBox(2);
-                Label nm = new Label(item.name());
+                Label nm = new Label(item.name() + (item.hasDoubleClickLauncher() ? "  [PIN Shortcut]" : ""));
                 nm.setStyle("-fx-text-fill: #F2EDF8; -fx-font-weight: bold; -fx-font-size: 13px;");
-                Label pth = new Label(FormatUtils.truncateMiddle(item.path(), 54));
+                Label pth = new Label(FormatUtils.truncateMiddle(item.displayPath(), 54));
                 pth.getStyleClass().add("mono");
                 pth.setStyle("-fx-text-fill: #8E8398; -fx-font-size: 11px;");
                 meta.getChildren().addAll(nm, pth);

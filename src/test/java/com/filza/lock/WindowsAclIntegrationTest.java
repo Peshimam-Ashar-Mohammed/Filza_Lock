@@ -108,6 +108,47 @@ class WindowsAclIntegrationTest {
 
             assertTrue(lockService.removeProtection(nestedLock.item().id(), "Nested!123".toCharArray()).success());
             assertEquals("Nested confidential file", Files.readString(deepFile, StandardCharsets.UTF_8));
+
+            // 4. Double-Click PIN Launcher (.lnk) end-to-end NTFS test (folder)
+            Path launcherFolder = tempDir.resolve("Random Certs Test");
+            Files.createDirectories(launcherFolder);
+            Path certFile = launcherFolder.resolve("cert.txt");
+            Files.writeString(certFile, "Certificate contents intact", StandardCharsets.UTF_8);
+
+            var lnkLock = lockService.lockNewItem(
+                    launcherFolder, "123456".toCharArray(), "123456".toCharArray(), null, true);
+            assertTrue(lnkLock.success(), lnkLock.message());
+            assertTrue(lnkLock.item().hasDoubleClickLauncher());
+
+            Path launcherPath = Path.of(lnkLock.item().launcherPath());
+            Path backingPath = Path.of(lnkLock.item().path());
+            assertTrue(Files.exists(launcherPath), "Expected .lnk double-click launcher to exist");
+            assertFalse(Files.exists(launcherFolder), "Original folder path should be replaced by .lnk launcher");
+            assertTrue(Files.exists(backingPath), "Hidden backing folder must exist");
+            assertThrows(AccessDeniedException.class, () -> {
+                try (var s = Files.list(backingPath)) { s.toList(); }
+            });
+
+            // Wrong 6-char PIN fails
+            assertFalse(lockService.unlockItem(lnkLock.item().id(), "654321".toCharArray()).success());
+
+            // Temporary unlock restores access to backing folder while keeping .lnk launcher
+            assertTrue(lockService.unlockItem(lnkLock.item().id(), "123456".toCharArray()).success());
+            assertTrue(Files.exists(launcherPath));
+            assertEquals("Certificate contents intact", Files.readString(backingPath.resolve("cert.txt"), StandardCharsets.UTF_8));
+
+            // Relock
+            assertTrue(lockService.relockItem(lnkLock.item().id()).success());
+            assertThrows(AccessDeniedException.class, () -> {
+                try (var s = Files.list(backingPath)) { s.toList(); }
+            });
+
+            // Permanent Unlock restores original folder name, removes .lnk, restores ACL & contents
+            assertTrue(lockService.removeProtection(lnkLock.item().id(), "123456".toCharArray()).success());
+            assertFalse(Files.exists(launcherPath), ".lnk launcher must be removed on Permanent Unlock");
+            assertFalse(Files.exists(backingPath), "Backing folder must be renamed back");
+            assertTrue(Files.isDirectory(launcherFolder), "Original folder must exist again");
+            assertEquals("Certificate contents intact", Files.readString(certFile, StandardCharsets.UTF_8));
         }
     }
 }
