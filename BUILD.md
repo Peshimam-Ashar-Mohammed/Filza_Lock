@@ -1,0 +1,90 @@
+# Building & Packaging FilzaLock
+
+## Prerequisites
+
+- **OS:** Windows 10 or Windows 11 (64-bit, NTFS recommended for Standard Lock)
+- **JDK:** Java 21 LTS (with `jpackage` included)
+- **Build Tool:** Apache Maven 3.9+
+- **Optional (for `.exe`/`.msi` installer):** WiX Toolset 3.11+ on `PATH` (required by `jpackage --type exe` / `--type msi`). Without WiX, `jpackage --type app-image` produces a complete self-contained portable Windows bundle (`FilzaLock.exe` + embedded runtime).
+
+## Build & Run Automated Tests
+
+```powershell
+# Compile and run all unit tests + real Windows NTFS integration tests
+mvn test
+
+# Build JARs and stage runtime dependencies under target/dist/
+mvn package
+```
+
+## Run From Source (Development)
+
+```powershell
+mvn javafx:run
+```
+
+Or run the packaged JAR directly:
+
+```powershell
+java -jar target\dist\filzalock-1.0.0.jar
+```
+
+## Package Windows Application (`jpackage`)
+
+### Portable Self-Contained App Image (no WiX required)
+
+```powershell
+jpackage `
+  --type app-image `
+  --name FilzaLock `
+  --app-version 1.0.0 `
+  --vendor "FilzaLock" `
+  --description "Lock. Protect. Control." `
+  --input target\dist `
+  --main-jar filzalock-1.0.0.jar `
+  --main-class com.filza.lock.app.Launcher `
+  --icon src\main\resources\icons\filzalock.ico `
+  --dest packaging\output `
+  --java-options "-Dprism.lcdtext=false"
+```
+
+This creates `packaging\output\FilzaLock\FilzaLock.exe` with an embedded Java 21 runtime — no separate Java installation required on the target machine.
+
+### Windows Installer (`.exe` or `.msi`, requires WiX Toolset 3.x)
+
+Install WiX Toolset 3.11+ (e.g., via `winget install WiXToolset.WiXToolset` or the WiX 3.14 release archive), then run:
+
+```powershell
+jpackage `
+  --type exe `
+  --name FilzaLock `
+  --app-version 1.0.0 `
+  --vendor "FilzaLock" `
+  --description "Lock. Protect. Control." `
+  --input target\dist `
+  --main-jar filzalock-1.0.0.jar `
+  --main-class com.filza.lock.app.Launcher `
+  --icon src\main\resources\icons\filzalock.ico `
+  --dest packaging\output `
+  --win-dir-chooser `
+  --win-menu `
+  --win-shortcut `
+  --win-per-user-install `
+  --java-options "-Dprism.lcdtext=false"
+```
+
+Notice `--win-per-user-install`: FilzaLock does **not** require administrator privileges for installation, core usage, or per-user File Explorer context-menu registration (`HKCU\Software\Classes`).
+
+## Local Application Data
+
+By default, FilzaLock stores its SQLite database, logs, default encrypted vaults, and backups under:
+
+```text
+%LOCALAPPDATA%\FilzaLock\
+├── filzalock.db
+├── logs\filzalock.log
+├── vaults\
+└── backups\
+```
+
+You can override this path for testing using `-Dfilzalock.data.dir=<path>`.

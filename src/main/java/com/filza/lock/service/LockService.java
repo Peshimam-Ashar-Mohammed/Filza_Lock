@@ -1,0 +1,527 @@
+package com.filza.lock.service;
+
+import com.filza.lock.model.AclSnapshot;
+import com.filza.lock.model.ActivityEventType;
+import com.filza.lock.model.FilesystemInfo;
+import com.filza.lock.model.ItemType;
+import com.filza.lock.model.LockStatus;
+import com.filza.lock.model.ProtectedItem;
+import com.filza.lock.model.ProtectionMode;
+import com.filza.lock.recovery.RecoveryKeyService;
+import com.filza.lock.security.PasswordHasher;
+import com.filza.lock.security.PasswordPolicy;
+import com.filza.lock.security.SensitiveData;
+import com.filza.lock.storage.ProtectedItemRepository;
+import com.filza.lock.windows.FileProtectionProvider;
+import com.filza.lock.windows.WindowsFilesystemUtil;
+import com.filza.lock.windows.WindowsProtectionException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+/**
+ * Core Standard Lock service. Manages NTFS ACL capture, restrictive locking, password-verified
+ * unlocking, relocking, password change, recovery, crash recovery, and safe removal.
+ */
+public final class LockService {
+    private static final Logger log = LoggerFactory.getLogger(LockService.class);
+
+    public record OperationResult(boolean success, String message, ProtectedItem item) {
+        public static OperationResult ok(String msg, ProtectedItem item) { return new OperationResult(true, msg, item); }
+        public static OperationResult fail(String msg) { return new OperationResult(false, msg, null); }
+        public static OperationResult fail(String msg, ProtectedItem item) { return new OperationResult(false, msg, item); }
+    }
+
+    private final ProtectedItemRepository repository;
+    private final FileProtectionProvider protectionProvider;
+    private final PasswordHasher hasher;
+    private final RecoveryKeyService recoveryKeyService;
+    private final ActivityLogService activityLog;
+
+    private final Object operationLock = new Object();
+
+    public LockService(
+            ProtectedItemRepository repository,
+            FileProtectionProvider protectionProvider,
+            PasswordHasher hasher,
+            RecoveryKeyService recoveryKeyService,
+            ActivityLogService activityLog
+    ) {
+        this.repository = repository;
+        this.protectionProvider = protectionProvider;
+        this.hasher = hasher;
+        this.recoveryKeyService = recoveryKeyService;
+        this.activityLog = activityLog;
+    }
+
+    public List<ProtectedItem> getAllItems() {
+        return repository.findAll();
+    }
+
+    public Optional<ProtectedItem> findByPath(Path path) {
+        if (path == null) return Optional.empty();
+        return repository.findByPathIgnoreCase(path.toAbsolutePath().normalize().toString());
+    }
+
+    public Optional<ProtectedItem> findById(String id) {
+        return repository.findById(id);
+    }
+
+    public FilesystemInfo inspectPath(Path path) {
+        return protectionProvider.inspectFilesystem(path);
+    }
+
+    public String getSecurityLimitationNotice() {
+        return protectionProvider.getLimitationNotice();
+    }
+
+    public OperationResult lockNewItem(
+            Path rawPath,
+            char[] password,
+            char[] confirmPassword,
+            String optionalRecoveryKey
+    ) {
+        try {
+            String validation = PasswordPolicy.validate(password, confirmPassword);
+            if (validation != null) {
+                return OperationResult.fail(validation);
+            }
+            if (rawPath == null) {
+                return OperationResult.fail("No file or folder selected.");
+            }
+            Path path = rawPath.toAbsolutePath().normalize();
+            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                return OperationResult.fail("The selected file or folder does not exist.");
+            }
+            if (WindowsFilesystemUtil.isProtectedSystemRoot(path)) {
+                return OperationResult.fail("Refusing to lock a Windows system or drive root directory.");
+            }
+            if (protectionProvider.isReparsePointOrSymlink(path)) {
+                return OperationResult.fail(
+                        "Symbolic links, junctions, and reparse points cannot be protected with Standard Lock.");
+            }
+
+            synchronized (operationLock) {
+                if (repository.findByPathIgnoreCase(path.toString()).isPresent()) {
+                    return OperationResult.fail("This file or folder is already managed by FilzaLock.");
+                }
+
+                FilesystemInfo fsInfo = protectionProvider.inspectFilesystem(path);
+                if (!fsInfo.supportsNtfsAcls()) {
+                    return OperationResult.fail(fsInfo.reason());
+                }
+
+                boolean isDir = Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS);
+                long size = WindowsFilesystemUtil.safeCalculateSize(path, null);
+                Instant modified = getLastModified(path);
+
+                // Step 1: Capture exact original security descriptor BEFORE mutating anything
+                AclSnapshot snapshot = protectionProvider.captureSnapshot(path);
+
+                String pwVerifier = hasher.hash(password);
+                String recVerifier = null;
+                boolean hasRec = false;
+                if (optionalRecoveryKey != null && !optionalRecoveryKey.isBlank()) {
+                    if (!RecoveryKeyService.hasValidFormat(optionalRecoveryKey)) {
+                        return OperationResult.fail("Item recovery key has an invalid format.");
+                    }
+                    recVerifier = recoveryKeyService.hashRecoveryKey(optionalRecoveryKey);
+                    hasRec = true;
+                }
+
+                Instant now = Instant.now();
+                String itemName = path.getFileName() != null ? path.getFileName().toString() : path.toString();
+
+                // Step 2: Persist PENDING_LOCK record with full original snapshot first (crash safety!)
+                ProtectedItem pending = new ProtectedItem(
+                        UUID.randomUUID().toString(),
+                        itemName,
+                        path.toString(),
+                        isDir ? ItemType.FOLDER : ItemType.FILE,
+                        ProtectionMode.STANDARD_LOCK,
+                        LockStatus.PENDING_LOCK,
+                        size,
+                        pwVerifier,
+                        recVerifier,
+                        hasRec,
+                        snapshot.sddl(),
+                        snapshot.ownerSid(),
+                        snapshot.inheritanceProtected(),
+                        snapshot.userSid(),
+                        snapshot.filesystem(),
+                        null,
+                        now,
+                        modified,
+                        now
+                );
+                repository.insert(pending);
+
+                // Step 3: Apply restrictive ACL and verify
+                try {
+                    protectionProvider.applyRestrictiveAcl(path, isDir, snapshot);
+                    boolean verified = protectionProvider.verifyLocked(path, isDir, snapshot);
+                    if (!verified) {
+                        // Roll back immediately so we never leave inconsistent permissions
+                        protectionProvider.restoreSnapshot(path, snapshot);
+                        repository.deleteById(pending.id());
+                        return OperationResult.fail("Lock verification failed. Original permissions were restored.");
+                    }
+
+                    ProtectedItem locked = pending.withStatus(LockStatus.LOCKED, null, Instant.now());
+                    repository.update(locked);
+                    activityLog.record(ActivityEventType.ITEM_PROTECTED, locked.name(), locked.path(), "SUCCESS",
+                            "Standard Lock applied and verified on " + fsInfo.filesystemName() + ".");
+                    return OperationResult.ok("Protected \"" + locked.name() + "\" with Standard Lock.", locked);
+                } catch (Exception ex) {
+                    log.error("Failed applying lock to {}: {}", path, ex.getMessage());
+                    try {
+                        protectionProvider.restoreSnapshot(path, snapshot);
+                    } catch (Exception restoreEx) {
+                        log.error("Rollback failed for {}: {}", path, restoreEx.getMessage());
+                        ProtectedItem errItem = pending.withStatus(LockStatus.ERROR,
+                                "Lock and automatic rollback failed: " + restoreEx.getMessage(), Instant.now());
+                        repository.update(errItem);
+                        activityLog.record(ActivityEventType.RESTORATION_FAILED, pending.name(), pending.path(),
+                                "ERROR", "Rollback failed after lock error.");
+                        return OperationResult.fail("Lock failed and rollback needs attention: " + restoreEx.getMessage(), errItem);
+                    }
+                    repository.deleteById(pending.id());
+                    return OperationResult.fail("Could not lock item: " + ex.getMessage());
+                }
+            }
+        } finally {
+            SensitiveData.wipe(password);
+            SensitiveData.wipe(confirmPassword);
+        }
+    }
+
+    public OperationResult unlockItem(String itemId, char[] password) {
+        try {
+            synchronized (operationLock) {
+                ProtectedItem item = repository.findById(itemId).orElse(null);
+                if (item == null) return OperationResult.fail("Protected item not found.");
+
+                if (!hasher.verify(password, item.passwordVerifier())) {
+                    activityLog.record(ActivityEventType.ITEM_UNLOCK_FAILED, item.name(), item.path(), "DENIED",
+                            "Incorrect password supplied.");
+                    return OperationResult.fail("Incorrect password for \"" + item.name() + "\".");
+                }
+
+                Path path = Paths.get(item.path());
+                if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                    ProtectedItem missing = item.withStatus(LockStatus.MISSING, "Path no longer exists on disk.", Instant.now());
+                    repository.update(missing);
+                    return OperationResult.fail("The item is missing or its drive is disconnected.", missing);
+                }
+
+                AclSnapshot snapshot = toSnapshot(item);
+                boolean isDir = item.itemType() == ItemType.FOLDER;
+
+                ProtectedItem pending = item.withStatus(LockStatus.PENDING_UNLOCK, null, Instant.now());
+                repository.update(pending);
+
+                try {
+                    protectionProvider.restoreSnapshot(path, snapshot);
+                    if (!protectionProvider.verifyAccessible(path, isDir)) {
+                        ProtectedItem err = pending.withStatus(LockStatus.ERROR,
+                                "ACL restored, but item could not be verified as accessible.", Instant.now());
+                        repository.update(err);
+                        activityLog.record(ActivityEventType.RESTORATION_FAILED, item.name(), item.path(),
+                                "WARNING", "Restored ACL could not be verified.");
+                        return OperationResult.fail("Permissions restored but accessibility check failed.", err);
+                    }
+
+                    ProtectedItem unlocked = pending.withStatus(LockStatus.UNLOCKED, null, Instant.now())
+                            .withSize(WindowsFilesystemUtil.safeCalculateSize(path, null), getLastModified(path));
+                    repository.update(unlocked);
+                    activityLog.record(ActivityEventType.ITEM_UNLOCKED, unlocked.name(), unlocked.path(), "SUCCESS",
+                            "Original NTFS permissions restored.");
+                    activityLog.record(ActivityEventType.RESTORATION_COMPLETED, unlocked.name(), unlocked.path(), "SUCCESS",
+                            "Accessibility verified after unlock.");
+                    return OperationResult.ok("Unlocked \"" + unlocked.name() + "\".", unlocked);
+                } catch (Exception ex) {
+                    ProtectedItem err = pending.withStatus(LockStatus.ERROR, ex.getMessage(), Instant.now());
+                    repository.update(err);
+                    activityLog.record(ActivityEventType.RESTORATION_FAILED, item.name(), item.path(), "ERROR",
+                            ex.getMessage());
+                    return OperationResult.fail("Failed to unlock: " + ex.getMessage(), err);
+                }
+            }
+        } finally {
+            SensitiveData.wipe(password);
+        }
+    }
+
+    public OperationResult relockItem(String itemId) {
+        synchronized (operationLock) {
+            ProtectedItem item = repository.findById(itemId).orElse(null);
+            if (item == null) return OperationResult.fail("Protected item not found.");
+
+            Path path = Paths.get(item.path());
+            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                ProtectedItem missing = item.withStatus(LockStatus.MISSING, "Path not found on disk.", Instant.now());
+                repository.update(missing);
+                return OperationResult.fail("Item is missing or its drive is disconnected.", missing);
+            }
+            if (protectionProvider.isReparsePointOrSymlink(path)) {
+                return OperationResult.fail("Target has been replaced with a symlink/reparse point; refusing to relock.");
+            }
+
+            boolean isDir = item.itemType() == ItemType.FOLDER;
+            // Refresh snapshot from currently accessible state
+            AclSnapshot snapshot = protectionProvider.captureSnapshot(path);
+            ProtectedItem withFreshSnap = item.withSnapshot(snapshot, Instant.now())
+                    .withStatus(LockStatus.PENDING_LOCK, null, Instant.now());
+            repository.update(withFreshSnap);
+
+            try {
+                protectionProvider.applyRestrictiveAcl(path, isDir, snapshot);
+                if (!protectionProvider.verifyLocked(path, isDir, snapshot)) {
+                    protectionProvider.restoreSnapshot(path, snapshot);
+                    ProtectedItem restored = withFreshSnap.withStatus(LockStatus.UNLOCKED,
+                            "Relock verification failed; original ACL restored.", Instant.now());
+                    repository.update(restored);
+                    return OperationResult.fail("Relock verification failed; original permissions restored.", restored);
+                }
+
+                ProtectedItem locked = withFreshSnap.withStatus(LockStatus.LOCKED, null, Instant.now());
+                repository.update(locked);
+                activityLog.record(ActivityEventType.ITEM_RELOCKED, locked.name(), locked.path(), "SUCCESS",
+                        "Item relocked and verified.");
+                return OperationResult.ok("Relocked \"" + locked.name() + "\".", locked);
+            } catch (Exception ex) {
+                try {
+                    protectionProvider.restoreSnapshot(path, snapshot);
+                } catch (Exception ignored) {}
+                ProtectedItem err = withFreshSnap.withStatus(LockStatus.ERROR, ex.getMessage(), Instant.now());
+                repository.update(err);
+                return OperationResult.fail("Failed to relock: " + ex.getMessage(), err);
+            }
+        }
+    }
+
+    public OperationResult changeItemPassword(String itemId, char[] currentPassword, char[] newPassword, char[] confirm) {
+        try {
+            synchronized (operationLock) {
+                ProtectedItem item = repository.findById(itemId).orElse(null);
+                if (item == null) return OperationResult.fail("Item not found.");
+                if (!hasher.verify(currentPassword, item.passwordVerifier())) {
+                    activityLog.record(ActivityEventType.ITEM_UNLOCK_FAILED, item.name(), item.path(), "DENIED",
+                            "Current item password verification failed.");
+                    return OperationResult.fail("Current password is incorrect.");
+                }
+                String err = PasswordPolicy.validate(newPassword, confirm);
+                if (err != null) return OperationResult.fail(err);
+
+                ProtectedItem updated = item.withPassword(hasher.hash(newPassword), Instant.now());
+                repository.update(updated);
+                activityLog.record(ActivityEventType.ITEM_PASSWORD_CHANGED, item.name(), item.path(), "SUCCESS",
+                        "Item password updated.");
+                return OperationResult.ok("Password updated for \"" + item.name() + "\".", updated);
+            }
+        } finally {
+            SensitiveData.wipe(currentPassword);
+            SensitiveData.wipe(newPassword);
+            SensitiveData.wipe(confirm);
+        }
+    }
+
+    public OperationResult resetItemPasswordWithRecoveryKey(String itemId, String rawKey, char[] newPassword, char[] confirm) {
+        try {
+            synchronized (operationLock) {
+                ProtectedItem item = repository.findById(itemId).orElse(null);
+                if (item == null) return OperationResult.fail("Item not found.");
+                if (!item.hasRecoveryKey() || item.recoveryKeyVerifier() == null) {
+                    return OperationResult.fail("This item does not have an item-specific recovery key configured.");
+                }
+                if (!recoveryKeyService.verifyRecoveryKey(rawKey, item.recoveryKeyVerifier())) {
+                    activityLog.record(ActivityEventType.ITEM_UNLOCK_FAILED, item.name(), item.path(), "DENIED",
+                            "Invalid item recovery key submitted.");
+                    return OperationResult.fail("Invalid recovery key for this item.");
+                }
+                String err = PasswordPolicy.validate(newPassword, confirm);
+                if (err != null) return OperationResult.fail(err);
+
+                ProtectedItem updated = item.withPassword(hasher.hash(newPassword), Instant.now());
+                repository.update(updated);
+                activityLog.record(ActivityEventType.ITEM_RECOVERY_USED, item.name(), item.path(), "SUCCESS",
+                        "Item password reset via item recovery key.");
+                return OperationResult.ok("Password reset for \"" + item.name() + "\".", updated);
+            }
+        } finally {
+            SensitiveData.wipe(newPassword);
+            SensitiveData.wipe(confirm);
+        }
+    }
+
+    public String rotateItemRecoveryKey(String itemId, char[] currentPassword) {
+        try {
+            synchronized (operationLock) {
+                ProtectedItem item = repository.findById(itemId).orElse(null);
+                if (item == null) throw new IllegalArgumentException("Item not found.");
+                if (!hasher.verify(currentPassword, item.passwordVerifier())) {
+                    throw new IllegalArgumentException("Current password is incorrect.");
+                }
+                String newKey = recoveryKeyService.generateRecoveryKey();
+                ProtectedItem updated = item.withRecoveryKey(recoveryKeyService.hashRecoveryKey(newKey), Instant.now());
+                repository.update(updated);
+                activityLog.record(ActivityEventType.RECOVERY_KEY_ROTATED, item.name(), item.path(), "SUCCESS",
+                        "Item recovery key rotated.");
+                return newKey;
+            }
+        } finally {
+            SensitiveData.wipe(currentPassword);
+        }
+    }
+
+    /**
+     * Permanently removes FilzaLock protection by restoring original ACLs, verifying accessibility,
+     * and only then removing the item record. Never deletes user data.
+     */
+    public OperationResult removeProtection(String itemId, char[] itemPassword) {
+        try {
+            synchronized (operationLock) {
+                ProtectedItem item = repository.findById(itemId).orElse(null);
+                if (item == null) return OperationResult.fail("Item not found.");
+                if (!hasher.verify(itemPassword, item.passwordVerifier())) {
+                    activityLog.record(ActivityEventType.ITEM_UNLOCK_FAILED, item.name(), item.path(), "DENIED",
+                            "Failed attempt to remove protection.");
+                    return OperationResult.fail("Incorrect password.");
+                }
+
+                Path path = Paths.get(item.path());
+                if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) && item.status() != LockStatus.UNLOCKED) {
+                    try {
+                        protectionProvider.restoreSnapshot(path, toSnapshot(item));
+                        if (!protectionProvider.verifyAccessible(path, item.itemType() == ItemType.FOLDER)) {
+                            return OperationResult.fail(
+                                    "Could not verify item accessibility after restoring ACL. Record retained for safety.");
+                        }
+                    } catch (WindowsProtectionException ex) {
+                        return OperationResult.fail("Failed to restore ACL: " + ex.getMessage()
+                                + " Record retained for safety.");
+                    }
+                }
+
+                repository.deleteById(itemId);
+                activityLog.record(ActivityEventType.PROTECTION_REMOVED, item.name(), item.path(), "SUCCESS",
+                        "Original permissions restored and item removed from protection. Data preserved.");
+                return OperationResult.ok("Protection removed from \"" + item.name() + "\". Original files preserved.", item);
+            }
+        } finally {
+            SensitiveData.wipe(itemPassword);
+        }
+    }
+
+    /**
+     * Restores original ACLs using authenticated master-session authority (e.g., uninstall prep).
+     */
+    public OperationResult forceRestoreForUninstall(ProtectedItem item) {
+        synchronized (operationLock) {
+            Path path = Paths.get(item.path());
+            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                return OperationResult.fail("Item path is missing or drive disconnected: " + item.path(), item);
+            }
+            if (item.status() == LockStatus.UNLOCKED
+                    && protectionProvider.verifyAccessible(path, item.itemType() == ItemType.FOLDER)) {
+                return OperationResult.ok("Already unlocked and accessible.", item);
+            }
+            try {
+                protectionProvider.restoreSnapshot(path, toSnapshot(item));
+                boolean ok = protectionProvider.verifyAccessible(path, item.itemType() == ItemType.FOLDER);
+                if (!ok) {
+                    return OperationResult.fail("ACL restored but verification failed.", item);
+                }
+                ProtectedItem updated = item.withStatus(LockStatus.UNLOCKED, null, Instant.now());
+                repository.update(updated);
+                activityLog.record(ActivityEventType.RESTORATION_COMPLETED, item.name(), item.path(), "SUCCESS",
+                        "Restored during uninstall preparation.");
+                return OperationResult.ok("Restored and verified accessible.", updated);
+            } catch (Exception ex) {
+                activityLog.record(ActivityEventType.RESTORATION_FAILED, item.name(), item.path(), "ERROR",
+                        ex.getMessage());
+                return OperationResult.fail("Restoration failed: " + ex.getMessage(), item);
+            }
+        }
+    }
+
+    /**
+     * Removes the item record from FilzaLock management without deleting any files.
+     */
+    public OperationResult removeFromManagementOnly(String itemId) {
+        synchronized (operationLock) {
+            ProtectedItem item = repository.findById(itemId).orElse(null);
+            if (item == null) return OperationResult.fail("Item not found.");
+            repository.deleteById(itemId);
+            activityLog.record(ActivityEventType.ITEM_REMOVED_FROM_LIST, item.name(), item.path(), "SUCCESS",
+                    "Removed from management list. Original file contents were not deleted.");
+            return OperationResult.ok("Removed \"" + item.name() + "\" from management. Files were untouched.", item);
+        }
+    }
+
+    /**
+     * Detects and safely reconciles any operations interrupted by a crash or sudden power loss.
+     */
+    public List<String> performCrashRecovery() {
+        List<String> notes = new ArrayList<>();
+        synchronized (operationLock) {
+            for (ProtectedItem item : repository.findPendingOperations()) {
+                Path path = Paths.get(item.path());
+                if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                    repository.update(item.withStatus(LockStatus.MISSING,
+                            "Interrupted operation detected, but path is missing.", Instant.now()));
+                    notes.add("Marked missing after interrupted operation: " + item.name());
+                    continue;
+                }
+                boolean isDir = item.itemType() == ItemType.FOLDER;
+                AclSnapshot snap = toSnapshot(item);
+                if (protectionProvider.verifyLocked(path, isDir, snap)) {
+                    repository.update(item.withStatus(LockStatus.LOCKED, null, Instant.now()));
+                    notes.add("Recovered interrupted lock (item is locked): " + item.name());
+                } else {
+                    try {
+                        protectionProvider.restoreSnapshot(path, snap);
+                        repository.update(item.withStatus(LockStatus.UNLOCKED, null, Instant.now()));
+                        notes.add("Restored original ACL after interrupted operation: " + item.name());
+                    } catch (Exception e) {
+                        repository.update(item.withStatus(LockStatus.ERROR,
+                                "Crash recovery requires manual attention: " + e.getMessage(), Instant.now()));
+                        notes.add("Needs attention after interrupted operation: " + item.name());
+                    }
+                }
+                activityLog.record(ActivityEventType.CRASH_RECOVERY, item.name(), item.path(), "INFO",
+                        "Reconciled interrupted " + item.status().name() + " state.");
+            }
+        }
+        return notes;
+    }
+
+    private static AclSnapshot toSnapshot(ProtectedItem item) {
+        return new AclSnapshot(
+                item.originalSddl(),
+                item.ownerSid(),
+                item.inheritanceProtected(),
+                item.userSid(),
+                item.filesystem(),
+                item.createdAt()
+        );
+    }
+
+    private static Instant getLastModified(Path path) {
+        try {
+            return Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS).toInstant();
+        } catch (IOException e) {
+            return Instant.now();
+        }
+    }
+}

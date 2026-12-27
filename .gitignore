@@ -1,0 +1,54 @@
+# FilzaLock .gitignore
+
+# Build & Packaging Outputs
+target/
+dist/
+packaging/output/
+*.class
+*.jar
+*.war
+*.exe
+*.msi
+
+# Runtime Data, Databases & Encrypted Vaults (NEVER commit!)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.flvault/
+*.flmeta
+*.flmeta.bak
+*.flblob
+vaults/
+backups/
+
+# Secrets, Keys & Recovery Artifacts (NEVER commit!)
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12
+*.jks
+*.keystore
+*Recovery-Key*.txt
+*recovery-key*
+*Emergency-Recovery-Guide*.txt
+credentials*
+secrets*
+
+# Logs
+*.log
+logs/
+
+# IDE & OS Files
+.idea/
+*.iml
+.vscode/
+.settings/
+.project
+.classpath
+.DS_Store
+Thumbs.db
+desktop.ini
