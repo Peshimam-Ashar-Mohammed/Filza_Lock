@@ -241,8 +241,8 @@ public final class LockItemDialog {
         pathLbl.getStyleClass().add("mono");
         pathLbl.setStyle("-fx-text-fill: #C9A8F5; -fx-font-size: 11.5px;");
 
-        Controls.SecretInput pw1 = new Controls.SecretInput("Item password (min. 8 characters)");
-        Controls.SecretInput pw2 = new Controls.SecretInput("Confirm item password");
+        Controls.SecretInput pw1 = new Controls.SecretInput("Item PIN or password (min. 6 characters)");
+        Controls.SecretInput pw2 = new Controls.SecretInput("Confirm item PIN or password");
         Controls.PasswordStrengthMeter meter = new Controls.PasswordStrengthMeter();
         pw1.textProperty().addListener((obs, o, n) -> {
             char[] c = n == null ? new char[0] : n.toCharArray();
@@ -307,24 +307,34 @@ public final class LockItemDialog {
             lockBtn.setDisable(true);
             lockBtn.setText("Applying ACL...");
             ctx.getBackgroundExecutor().submit(() -> {
-                LockService.OperationResult res = ctx.getLockService().lockNewItem(selectedPath, a, b, rk);
-                Platform.runLater(() -> {
-                    if (res.success()) {
-                        if (onItemAdded != null) onItemAdded.run();
-                        stage.close();
-                        String msg = res.message();
-                        if (rk != null) {
-                            msg += "\n\nSave your item recovery key offline:\n" + rk;
+                try {
+                    LockService.OperationResult res = ctx.getLockService().lockNewItem(selectedPath, a, b, rk);
+                    Platform.runLater(() -> {
+                        if (res.success()) {
+                            if (onItemAdded != null) onItemAdded.run();
+                            stage.close();
+                            String msg = res.message();
+                            if (rk != null) {
+                                msg += "\n\nSave your item recovery key offline:\n" + rk;
+                            }
+                            Controls.showInfo(owner, "Protection Applied", "Standard Lock Active", msg);
+                        } else {
+                            lockBtn.setDisable(false);
+                            lockBtn.setText("Apply Standard Lock");
+                            errLbl.setText(res.message());
+                            errLbl.setVisible(true);
+                            errLbl.setManaged(true);
                         }
-                        Controls.showInfo(owner, "Protection Applied", "Standard Lock Active", msg);
-                    } else {
+                    });
+                } catch (Throwable t) {
+                    Platform.runLater(() -> {
                         lockBtn.setDisable(false);
                         lockBtn.setText("Apply Standard Lock");
-                        errLbl.setText(res.message());
+                        errLbl.setText("Unexpected error: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
                         errLbl.setVisible(true);
                         errLbl.setManaged(true);
-                    }
-                });
+                    });
+                }
             });
         });
 

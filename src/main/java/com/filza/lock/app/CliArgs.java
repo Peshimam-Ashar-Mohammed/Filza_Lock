@@ -23,9 +23,9 @@ public record CliArgs(
                     action = arg.substring("--action=".length()).trim().toLowerCase();
                 } else if (arg.startsWith("--path=")) {
                     String raw = arg.substring("--path=".length()).trim();
-                    if (raw.startsWith("\"") && raw.endsWith("\"") && raw.length() >= 2) {
-                        raw = raw.substring(1, raw.length() - 1);
-                    }
+                    while (raw.startsWith("\"")) raw = raw.substring(1);
+                    while (raw.endsWith("\"")) raw = raw.substring(0, raw.length() - 1);
+                    raw = raw.trim();
                     if (!raw.isBlank()) {
                         path = Paths.get(raw);
                     }
@@ -38,6 +38,7 @@ public record CliArgs(
     }
 
     public boolean isExplorerAction() {
-        return action != null && targetPath != null && ("lock".equals(action) || "unlock".equals(action));
+        return action != null && targetPath != null
+                && ("lock".equals(action) || "unlock".equals(action) || "view".equals(action));
     }
 }

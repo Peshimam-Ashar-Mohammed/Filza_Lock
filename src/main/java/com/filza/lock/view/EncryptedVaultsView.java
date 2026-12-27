@@ -208,7 +208,7 @@ public final class EncryptedVaultsView extends ScrollPane {
         TextField nameField = new TextField();
         nameField.setPromptText("e.g., Personal Documents");
 
-        Controls.SecretInput pw1 = new Controls.SecretInput("Vault password (min. 8 characters)");
+        Controls.SecretInput pw1 = new Controls.SecretInput("Vault PIN / password (min. 6 characters)");
         Controls.SecretInput pw2 = new Controls.SecretInput("Confirm vault password");
         Controls.PasswordStrengthMeter meter = new Controls.PasswordStrengthMeter();
         pw1.textProperty().addListener((obs, o, n) -> {

@@ -20,12 +20,16 @@ import javafx.scene.control.ComboBox;
 import javafx.scene.control.ContextMenu;
 import javafx.scene.control.Label;
 import javafx.scene.control.MenuItem;
+import javafx.scene.control.OverrunStyle;
 import javafx.scene.control.SeparatorMenuItem;
 import javafx.scene.control.TableCell;
 import javafx.scene.control.TableColumn;
+import javafx.scene.control.TableRow;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
+import javafx.scene.control.Tooltip;
+import javafx.scene.input.MouseButton;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
@@ -33,14 +37,15 @@ import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 import javafx.stage.Modality;
 import javafx.stage.Stage;
+import javafx.stage.Window;
 
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 
 /**
- * Full item management view with search, filtering, sorting, lock/unlock, password change,
- * recovery reset, inspection details, safe protection removal, and non-destructive list removal.
+ * Full item management view separating Android App Lock-style temporary View (PIN)
+ * from Permanent Unlock (Remove Protection).
  */
 public final class MyLocksView extends BorderPane {
     private final AppContext ctx;
@@ -52,20 +57,25 @@ public final class MyLocksView extends BorderPane {
     private final ComboBox<String> sortBox = new ComboBox<>();
     private final Label countLabel = new Label();
 
+    private final Button viewSelectedBtn = new Button("View (PIN)");
+    private final Button relockSelectedBtn = new Button("Relock");
+    private final Button permUnlockSelectedBtn = new Button("Permanent Unlock");
+    private final Button detailsSelectedBtn = new Button("Details");
+
     public MyLocksView(AppContext ctx, Runnable onOpenLockDialog) {
         this.ctx = ctx;
         this.onOpenLockDialog = onOpenLockDialog;
 
-        setPadding(new Insets(26, 30, 26, 30));
+        setPadding(new Insets(22, 24, 22, 24));
         setStyle("-fx-background-color: #100D16;");
 
-        VBox top = new VBox(14);
+        VBox top = new VBox(12);
         HBox header = new HBox(12);
         header.setAlignment(Pos.CENTER_LEFT);
         VBox titleCol = new VBox(3);
         Label title = new Label("My Locks");
         title.getStyleClass().add("page-title");
-        Label subtitle = new Label("Manage your Standard Lock files and folders. Original paths are preserved.");
+        Label subtitle = new Label("Double-click any item or click View (PIN) to open it temporarily, then Relock when done.");
         subtitle.getStyleClass().add("page-subtitle");
         titleCol.getChildren().addAll(title, subtitle);
 
@@ -77,14 +87,13 @@ public final class MyLocksView extends BorderPane {
         addBtn.setOnAction(e -> onOpenLockDialog.run());
         header.getChildren().addAll(titleCol, sp, addBtn);
 
-        // Toolbar: search + filter + sort
         HBox toolbar = new HBox(10);
         toolbar.setAlignment(Pos.CENTER_LEFT);
         searchField.setPromptText("Search by name or path...");
-        searchField.setPrefWidth(270);
+        searchField.setPrefWidth(220);
         searchField.textProperty().addListener((obs, o, n) -> applyFilters());
 
-        statusFilter.getItems().addAll("All Statuses", "Locked", "Unlocked", "Missing / Error");
+        statusFilter.getItems().addAll("All Statuses", "Locked", "Unlocked (Viewing)", "Missing / Error");
         statusFilter.getSelectionModel().selectFirst();
         statusFilter.setOnAction(e -> applyFilters());
 
@@ -102,8 +111,45 @@ public final class MyLocksView extends BorderPane {
         refreshBtn.setOnAction(e -> refresh());
 
         toolbar.getChildren().addAll(searchField, statusFilter, sortBox, tsp, countLabel, refreshBtn);
-        top.getChildren().addAll(header, toolbar);
-        BorderPane.setMargin(top, new Insets(0, 0, 14, 0));
+
+        // Selection bar clearly separating View (PIN) vs Relock vs Permanent Unlock
+        HBox selectionBar = new HBox(10);
+        selectionBar.setAlignment(Pos.CENTER_LEFT);
+        viewSelectedBtn.getStyleClass().add("btn-primary");
+        viewSelectedBtn.setGraphic(Icons.fill(Icons.EYE, 14, "#100D16"));
+        viewSelectedBtn.setDisable(true);
+        viewSelectedBtn.setOnAction(e -> {
+            ProtectedItem sel = table.getSelectionModel().getSelectedItem();
+            if (sel != null) showViewDialog(ctx, getScene().getWindow(), sel, this::refresh);
+        });
+
+        relockSelectedBtn.getStyleClass().add("btn-secondary");
+        relockSelectedBtn.setGraphic(Icons.fill(Icons.LOCK, 14, Icons.LAVENDER));
+        relockSelectedBtn.setDisable(true);
+        relockSelectedBtn.setOnAction(e -> {
+            ProtectedItem sel = table.getSelectionModel().getSelectedItem();
+            if (sel != null) handleRelock(sel);
+        });
+
+        permUnlockSelectedBtn.getStyleClass().add("btn-danger");
+        permUnlockSelectedBtn.setGraphic(Icons.fill(Icons.UNLOCK, 14, "#F4A6B4"));
+        permUnlockSelectedBtn.setDisable(true);
+        permUnlockSelectedBtn.setOnAction(e -> {
+            ProtectedItem sel = table.getSelectionModel().getSelectedItem();
+            if (sel != null) showPermanentUnlockDialog(ctx, getScene().getWindow(), sel, this::refresh);
+        });
+
+        detailsSelectedBtn.getStyleClass().add("btn-secondary");
+        detailsSelectedBtn.setDisable(true);
+        detailsSelectedBtn.setOnAction(e -> {
+            ProtectedItem sel = table.getSelectionModel().getSelectedItem();
+            if (sel != null) showDetailsDialog(sel);
+        });
+
+        selectionBar.getChildren().addAll(viewSelectedBtn, relockSelectedBtn, permUnlockSelectedBtn, detailsSelectedBtn);
+
+        top.getChildren().addAll(header, toolbar, selectionBar);
+        BorderPane.setMargin(top, new Insets(0, 0, 12, 0));
         setTop(top);
 
         configureTable();
@@ -116,18 +162,33 @@ public final class MyLocksView extends BorderPane {
         table.setItems(rows);
         table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_FLEX_LAST_COLUMN);
 
+        table.getSelectionModel().selectedItemProperty().addListener((obs, oldItem, sel) -> updateSelectionButtons(sel));
+
+        // Double-click any row: always prompt PIN/password to View & Open (Android App Lock style!)
+        table.setRowFactory(tv -> {
+            TableRow<ProtectedItem> row = new TableRow<>();
+            row.setOnMouseClicked(event -> {
+                if (!row.isEmpty() && event.getClickCount() == 2 && event.getButton() == MouseButton.PRIMARY) {
+                    ProtectedItem item = row.getItem();
+                    showViewDialog(ctx, getScene().getWindow(), item, this::refresh);
+                }
+            });
+            return row;
+        });
+
         Button emptyBtn = new Button("Lock First File / Folder");
         emptyBtn.getStyleClass().add("btn-primary");
         emptyBtn.setOnAction(e -> onOpenLockDialog.run());
         table.setPlaceholder(Controls.emptyState(
                 Icons.LOCK,
                 "No Protected Items Yet",
-                "Use Standard Lock to password-protect individual files or folders without encrypting or moving them.",
+                "Use Standard Lock to protect files or folders with a 6+ character PIN or password.",
                 emptyBtn
         ));
 
         TableColumn<ProtectedItem, ProtectedItem> nameCol = new TableColumn<>("Name");
-        nameCol.setMinWidth(170);
+        nameCol.setMinWidth(140);
+        nameCol.setPrefWidth(210);
         nameCol.setCellValueFactory(cd -> new javafx.beans.property.SimpleObjectProperty<>(cd.getValue()));
         nameCol.setCellFactory(col -> new TableCell<>() {
             @Override
@@ -137,42 +198,30 @@ public final class MyLocksView extends BorderPane {
                     setGraphic(null);
                     setText(null);
                 } else {
-                    HBox h = new HBox(9);
+                    HBox h = new HBox(8);
                     h.setAlignment(Pos.CENTER_LEFT);
                     boolean isDir = item.itemType() == ItemType.FOLDER;
                     Label l = new Label(item.name());
                     l.setStyle("-fx-text-fill: #F2EDF8; -fx-font-weight: bold;");
+                    l.setTextOverrun(OverrunStyle.CENTER_ELLIPSIS);
                     h.getChildren().addAll(Icons.fill(isDir ? Icons.FOLDER : Icons.FILE, 15,
                             isDir ? Icons.WARNING : Icons.LAVENDER), l);
+                    setTooltip(new Tooltip(item.path()));
                     setGraphic(h);
                 }
             }
         });
 
         TableColumn<ProtectedItem, String> typeCol = new TableColumn<>("Type");
-        typeCol.setMinWidth(70);
-        typeCol.setMaxWidth(85);
+        typeCol.setMinWidth(52);
+        typeCol.setPrefWidth(62);
+        typeCol.setMaxWidth(72);
         typeCol.setCellValueFactory(cd -> new SimpleStringProperty(cd.getValue().itemType().getDisplayName()));
 
-        TableColumn<ProtectedItem, String> pathCol = new TableColumn<>("Location");
-        pathCol.setMinWidth(200);
-        pathCol.setCellValueFactory(cd -> new SimpleStringProperty(FormatUtils.truncateMiddle(cd.getValue().path(), 44)));
-        pathCol.setCellFactory(col -> new TableCell<>() {
-            @Override
-            protected void updateItem(String text, boolean empty) {
-                super.updateItem(text, empty);
-                if (empty || text == null) {
-                    setText(null);
-                } else {
-                    setText(text);
-                    setStyle("-fx-font-family: 'Consolas', monospace; -fx-font-size: 11.5px; -fx-text-fill: #A69BAD;");
-                }
-            }
-        });
-
         TableColumn<ProtectedItem, ProtectedItem> modeCol = new TableColumn<>("Mode");
-        modeCol.setMinWidth(95);
-        modeCol.setMaxWidth(115);
+        modeCol.setMinWidth(82);
+        modeCol.setPrefWidth(92);
+        modeCol.setMaxWidth(105);
         modeCol.setCellValueFactory(cd -> new javafx.beans.property.SimpleObjectProperty<>(cd.getValue()));
         modeCol.setCellFactory(col -> new TableCell<>() {
             @Override
@@ -183,30 +232,56 @@ public final class MyLocksView extends BorderPane {
         });
 
         TableColumn<ProtectedItem, String> sizeCol = new TableColumn<>("Size");
-        sizeCol.setMinWidth(80);
-        sizeCol.setMaxWidth(95);
+        sizeCol.setMinWidth(68);
+        sizeCol.setPrefWidth(78);
+        sizeCol.setMaxWidth(90);
         sizeCol.setCellValueFactory(cd -> new SimpleStringProperty(FormatUtils.formatBytes(cd.getValue().sizeBytes())));
 
         TableColumn<ProtectedItem, ProtectedItem> statusCol = new TableColumn<>("Status");
-        statusCol.setMinWidth(105);
-        statusCol.setMaxWidth(120);
+        statusCol.setMinWidth(98);
+        statusCol.setPrefWidth(108);
+        statusCol.setMaxWidth(122);
         statusCol.setCellValueFactory(cd -> new javafx.beans.property.SimpleObjectProperty<>(cd.getValue()));
         statusCol.setCellFactory(col -> new TableCell<>() {
             @Override
             protected void updateItem(ProtectedItem item, boolean empty) {
                 super.updateItem(item, empty);
-                setGraphic(empty || item == null ? null : Controls.statusBadge(item.status()));
+                if (empty || item == null) {
+                    setGraphic(null);
+                } else {
+                    Label badge = Controls.statusBadge(item.status());
+                    if (item.status() == LockStatus.UNLOCKED) badge.setText("● Viewing");
+                    setGraphic(badge);
+                }
             }
         });
 
-        TableColumn<ProtectedItem, String> modCol = new TableColumn<>("Modified");
-        modCol.setMinWidth(125);
-        modCol.setMaxWidth(140);
-        modCol.setCellValueFactory(cd -> new SimpleStringProperty(FormatUtils.formatDate(cd.getValue().lastModifiedAt())));
+        TableColumn<ProtectedItem, String> pathCol = new TableColumn<>("Location");
+        pathCol.setMinWidth(110);
+        pathCol.setPrefWidth(160);
+        pathCol.setCellValueFactory(cd -> new SimpleStringProperty(FormatUtils.truncateMiddle(cd.getValue().path(), 32)));
+        pathCol.setCellFactory(col -> new TableCell<>() {
+            @Override
+            protected void updateItem(String text, boolean empty) {
+                super.updateItem(text, empty);
+                if (empty || text == null) {
+                    setText(null);
+                    setTooltip(null);
+                } else {
+                    setText(text);
+                    setStyle("-fx-font-family: 'Consolas', monospace; -fx-font-size: 11px; -fx-text-fill: #A69BAD;");
+                    ProtectedItem rowItem = getTableRow() != null ? getTableRow().getItem() : null;
+                    if (rowItem != null) {
+                        setTooltip(new Tooltip(rowItem.path()));
+                    }
+                }
+            }
+        });
 
         TableColumn<ProtectedItem, ProtectedItem> actionCol = new TableColumn<>("Actions");
-        actionCol.setMinWidth(125);
-        actionCol.setMaxWidth(145);
+        actionCol.setMinWidth(124);
+        actionCol.setPrefWidth(134);
+        actionCol.setMaxWidth(144);
         actionCol.setCellValueFactory(cd -> new javafx.beans.property.SimpleObjectProperty<>(cd.getValue()));
         actionCol.setCellFactory(col -> new TableCell<>() {
             @Override
@@ -218,12 +293,13 @@ public final class MyLocksView extends BorderPane {
                 }
                 HBox box = new HBox(6);
                 box.setAlignment(Pos.CENTER_LEFT);
-                Button primary = new Button(item.status() == LockStatus.UNLOCKED ? "Lock" : "Unlock");
-                primary.getStyleClass().add("btn-secondary");
+                boolean isUnlocked = item.status() == LockStatus.UNLOCKED;
+                Button primary = new Button(isUnlocked ? "Relock" : "View");
+                primary.getStyleClass().add(isUnlocked ? "btn-secondary" : "btn-primary");
                 primary.setPadding(new Insets(4, 10, 4, 10));
                 primary.setOnAction(e -> {
-                    if (item.status() == LockStatus.UNLOCKED) handleRelock(item);
-                    else showUnlockDialog(item);
+                    if (isUnlocked) handleRelock(item);
+                    else showViewDialog(ctx, getScene().getWindow(), item, MyLocksView.this::refresh);
                 });
 
                 Button more = new Button();
@@ -236,28 +312,47 @@ public final class MyLocksView extends BorderPane {
             }
         });
 
-        table.getColumns().setAll(List.of(nameCol, typeCol, pathCol, modeCol, sizeCol, statusCol, modCol, actionCol));
+        table.getColumns().setAll(List.of(nameCol, typeCol, modeCol, sizeCol, statusCol, pathCol, actionCol));
+    }
+
+    private void updateSelectionButtons(ProtectedItem sel) {
+        if (sel == null) {
+            viewSelectedBtn.setDisable(true);
+            relockSelectedBtn.setDisable(true);
+            permUnlockSelectedBtn.setDisable(true);
+            detailsSelectedBtn.setDisable(true);
+        } else {
+            boolean unlocked = sel.status() == LockStatus.UNLOCKED;
+            viewSelectedBtn.setDisable(false);
+            relockSelectedBtn.setDisable(!unlocked);
+            permUnlockSelectedBtn.setDisable(false);
+            detailsSelectedBtn.setDisable(false);
+        }
     }
 
     private void showItemMenu(ProtectedItem item, Button anchor) {
         ContextMenu menu = new ContextMenu();
-        MenuItem toggle = new MenuItem(item.status() == LockStatus.UNLOCKED ? "Relock Item" : "Unlock Item");
+        MenuItem viewItem = new MenuItem("View & Open (Temporary — PIN)");
+        viewItem.setOnAction(e -> showViewDialog(ctx, getScene().getWindow(), item, this::refresh));
+
+        MenuItem toggle = new MenuItem(item.status() == LockStatus.UNLOCKED ? "Relock Now" : "Unlock (Keep in List)");
         toggle.setOnAction(e -> {
             if (item.status() == LockStatus.UNLOCKED) handleRelock(item);
-            else showUnlockDialog(item);
+            else showUnlockOnlyDialog(ctx, getScene().getWindow(), item, this::refresh);
         });
+
         MenuItem details = new MenuItem("View Details & ACL Info");
         details.setOnAction(e -> showDetailsDialog(item));
 
-        MenuItem changePw = new MenuItem("Change Password");
+        MenuItem changePw = new MenuItem("Change PIN / Password");
         changePw.setOnAction(e -> showChangePasswordDialog(item));
 
-        MenuItem recover = new MenuItem("Reset Password via Recovery Key");
+        MenuItem recover = new MenuItem("Reset PIN / Password via Recovery Key");
         recover.setDisable(!item.hasRecoveryKey());
-        recover.setOnAction(e -> showRecoverDialog(item));
+        recover.setOnAction(e -> showRecoverDialog(ctx, getScene().getWindow(), item, this::refresh));
 
-        MenuItem removeProt = new MenuItem("Remove Protection (Restore ACL)");
-        removeProt.setOnAction(e -> showRemoveProtectionDialog(item));
+        MenuItem permUnlock = new MenuItem("Permanent Unlock (Remove Protection)");
+        permUnlock.setOnAction(e -> showPermanentUnlockDialog(ctx, getScene().getWindow(), item, this::refresh));
 
         MenuItem removeList = new MenuItem("Remove From Management Only");
         removeList.setOnAction(e -> {
@@ -270,7 +365,7 @@ public final class MyLocksView extends BorderPane {
             }
         });
 
-        menu.getItems().addAll(toggle, details, changePw, recover, new SeparatorMenuItem(), removeProt, removeList);
+        menu.getItems().addAll(viewItem, toggle, details, changePw, recover, new SeparatorMenuItem(), permUnlock, removeList);
         menu.show(anchor, javafx.geometry.Side.BOTTOM, 0, 4);
     }
 
@@ -290,7 +385,7 @@ public final class MyLocksView extends BorderPane {
                 if (!match) return false;
             }
             if ("Locked".equals(sf)) return item.status() == LockStatus.LOCKED;
-            if ("Unlocked".equals(sf)) return item.status() == LockStatus.UNLOCKED;
+            if ("Unlocked (Viewing)".equals(sf)) return item.status() == LockStatus.UNLOCKED;
             if ("Missing / Error".equals(sf))
                 return item.status() == LockStatus.MISSING || item.status() == LockStatus.ERROR;
             return true;
@@ -305,44 +400,178 @@ public final class MyLocksView extends BorderPane {
 
         rows.setAll(filtered.stream().sorted(cmp).toList());
         countLabel.setText(rows.size() + " of " + all.size() + " item(s)");
+        updateSelectionButtons(table.getSelectionModel().getSelectedItem());
     }
 
     private void handleRelock(ProtectedItem item) {
         ctx.getBackgroundExecutor().submit(() -> {
-            LockService.OperationResult res = ctx.getLockService().relockItem(item.id());
-            Platform.runLater(() -> {
-                refresh();
-                if (!res.success()) Controls.showError(getScene().getWindow(), "Relock Failed", res.message());
-            });
+            try {
+                LockService.OperationResult res = ctx.getLockService().relockItem(item.id());
+                Platform.runLater(() -> {
+                    refresh();
+                    if (!res.success() && getScene() != null) {
+                        Controls.showError(getScene().getWindow(), "Relock Failed",
+                                res.message() + "\n\nTip: Close the file in any viewer app first, then click Relock again.");
+                    }
+                });
+            } catch (Throwable t) {
+                Platform.runLater(() -> {
+                    refresh();
+                    if (getScene() != null) {
+                        Controls.showError(getScene().getWindow(), "Relock Error",
+                                t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                    }
+                });
+            }
         });
     }
 
-    private void showUnlockDialog(ProtectedItem item) {
-        Stage d = modalStage("Unlock — " + item.name(), 440, 290);
+    /**
+     * Android App Lock-style View dialog: prompts PIN/password, temporarily restores access,
+     * opens the file/folder in its default Windows app, and offers one-click Relock afterward.
+     */
+    public static void showViewDialog(AppContext ctx, Window owner, ProtectedItem item, Runnable onDone) {
+        Stage d = new Stage();
+        if (owner != null) d.initOwner(owner);
+        d.initModality(Modality.WINDOW_MODAL);
+        d.setTitle("View — " + item.name());
+        d.setResizable(false);
+
+        VBox box = new VBox(14);
+        box.getStyleClass().add("app-root");
+        box.setPadding(new Insets(24));
+        box.setAlignment(Pos.CENTER);
+
+        Label title = new Label("View \"" + item.name() + "\"");
+        title.setWrapText(true);
+        title.setStyle("-fx-font-size: 16px; -fx-font-weight: bold; -fx-text-fill: #F2EDF8; -fx-text-alignment: center;");
+        Label sub = new Label("Enter your PIN or password to open this item temporarily. Protection remains managed so you can relock when done.");
+        sub.setWrapText(true);
+        sub.setStyle("-fx-text-fill: #A69BAD; -fx-font-size: 12px; -fx-text-alignment: center;");
+
+        Controls.SecretInput pw = new Controls.SecretInput("Enter PIN or password");
+        Label err = new Label();
+        err.setWrapText(true);
+        err.setStyle("-fx-text-fill: #E98B9C; -fx-font-size: 12px;");
+        err.setVisible(false);
+        err.setManaged(false);
+
+        Button forgot = new Button("Forgot PIN/password? Use recovery key");
+        forgot.getStyleClass().add("accent-link");
+        forgot.setDisable(!item.hasRecoveryKey());
+        forgot.setOnAction(e -> {
+            d.close();
+            showRecoverDialog(ctx, owner, item, onDone);
+        });
+
+        HBox btns = new HBox(10);
+        btns.setAlignment(Pos.CENTER);
+        Button cancel = new Button("Cancel");
+        cancel.getStyleClass().add("btn-secondary");
+        cancel.setOnAction(e -> d.close());
+        Button openBtn = new Button("View & Open");
+        openBtn.getStyleClass().add("btn-primary");
+
+        Runnable run = () -> {
+            char[] c = pw.getChars();
+            if (c.length == 0) {
+                err.setText("Please enter your PIN or password.");
+                err.setVisible(true);
+                err.setManaged(true);
+                return;
+            }
+            openBtn.setDisable(true);
+            openBtn.setText("Opening...");
+            err.setVisible(false);
+            err.setManaged(false);
+            ctx.getBackgroundExecutor().submit(() -> {
+                try {
+                    LockService.OperationResult res = ctx.getLockService().unlockAndView(item.id(), c);
+                    Platform.runLater(() -> {
+                        if (res.success()) {
+                            if (onDone != null) onDone.run();
+                            box.getChildren().clear();
+                            Label vt = new Label("Viewing \"" + item.name() + "\"");
+                            vt.setWrapText(true);
+                            vt.setStyle("-fx-font-size: 16px; -fx-font-weight: bold; -fx-text-fill: #F2EDF8;");
+                            Label vd = new Label(res.message() + "\nClose the viewer app when finished, then click Relock Now.");
+                            vd.setWrapText(true);
+                            vd.setStyle("-fx-text-fill: #A69BAD; -fx-font-size: 12px; -fx-text-alignment: center;");
+                            HBox row = new HBox(10);
+                            row.setAlignment(Pos.CENTER);
+                            Button leave = new Button("Keep Viewing");
+                            leave.getStyleClass().add("btn-secondary");
+                            leave.setOnAction(ev -> d.close());
+                            Button relock = new Button("Relock Now");
+                            relock.getStyleClass().add("btn-primary");
+                            relock.setOnAction(ev -> {
+                                relock.setDisable(true);
+                                relock.setText("Relocking...");
+                                ctx.getBackgroundExecutor().submit(() -> {
+                                    LockService.OperationResult rr = ctx.getLockService().relockItem(item.id());
+                                    Platform.runLater(() -> {
+                                        if (onDone != null) onDone.run();
+                                        d.close();
+                                        if (!rr.success() && owner != null) {
+                                            Controls.showError(owner, "Relock Failed", rr.message());
+                                        }
+                                    });
+                                });
+                            });
+                            row.getChildren().addAll(leave, relock);
+                            box.getChildren().addAll(Icons.fill(Icons.UNLOCK, 30, Icons.SUCCESS), vt, vd, row);
+                        } else {
+                            openBtn.setDisable(false);
+                            openBtn.setText("View & Open");
+                            err.setText(res.message());
+                            err.setVisible(true);
+                            err.setManaged(true);
+                            pw.clear();
+                            pw.focusInput();
+                        }
+                    });
+                } catch (Throwable t) {
+                    Platform.runLater(() -> {
+                        openBtn.setDisable(false);
+                        openBtn.setText("View & Open");
+                        err.setText("Error: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                        err.setVisible(true);
+                        err.setManaged(true);
+                    });
+                }
+            });
+        };
+        openBtn.setOnAction(e -> run.run());
+        pw.setOnAction(e -> run.run());
+        btns.getChildren().addAll(cancel, openBtn);
+
+        box.getChildren().addAll(Icons.fill(Icons.EYE, 30, Icons.PURPLE), title, sub, pw, err, forgot, btns);
+        d.setScene(styledScene(box, 470, 340));
+        d.show();
+        Platform.runLater(pw::focusInput);
+    }
+
+    public static void showUnlockOnlyDialog(AppContext ctx, Window owner, ProtectedItem item, Runnable onDone) {
+        Stage d = new Stage();
+        if (owner != null) d.initOwner(owner);
+        d.initModality(Modality.WINDOW_MODAL);
+        d.setTitle("Unlock — " + item.name());
+        d.setResizable(false);
+
         VBox box = new VBox(14);
         box.getStyleClass().add("app-root");
         box.setPadding(new Insets(24));
         box.setAlignment(Pos.CENTER);
 
         Label title = new Label("Unlock \"" + item.name() + "\"");
-        title.setStyle("-fx-font-size: 18px; -fx-font-weight: bold; -fx-text-fill: #F2EDF8;");
-        Label sub = new Label("Enter the item password to restore its original NTFS permissions.");
+        title.setWrapText(true);
+        title.setStyle("-fx-font-size: 16px; -fx-font-weight: bold; -fx-text-fill: #F2EDF8;");
+        Label sub = new Label("Temporarily restores NTFS access without removing it from My Locks.");
         sub.setWrapText(true);
-        sub.setStyle("-fx-text-fill: #A69BAD; -fx-font-size: 12.5px; -fx-text-alignment: center;");
-
-        Controls.SecretInput pw = new Controls.SecretInput("Item password");
+        sub.setStyle("-fx-text-fill: #A69BAD; -fx-font-size: 12px; -fx-text-alignment: center;");
+        Controls.SecretInput pw = new Controls.SecretInput("Enter PIN or password");
         Label err = new Label();
         err.setStyle("-fx-text-fill: #E98B9C; -fx-font-size: 12px;");
-        err.setVisible(false);
-        err.setManaged(false);
-
-        Button forgot = new Button("Forgot password? Use recovery key");
-        forgot.getStyleClass().add("accent-link");
-        forgot.setDisable(!item.hasRecoveryKey());
-        forgot.setOnAction(e -> {
-            d.close();
-            showRecoverDialog(item);
-        });
 
         HBox btns = new HBox(10);
         btns.setAlignment(Pos.CENTER);
@@ -354,44 +583,56 @@ public final class MyLocksView extends BorderPane {
         Runnable run = () -> {
             char[] c = pw.getChars();
             ok.setDisable(true);
-            ok.setText("Unlocking...");
             ctx.getBackgroundExecutor().submit(() -> {
-                LockService.OperationResult res = ctx.getLockService().unlockItem(item.id(), c);
-                Platform.runLater(() -> {
-                    if (res.success()) {
-                        d.close();
-                        refresh();
-                    } else {
+                try {
+                    LockService.OperationResult res = ctx.getLockService().unlockItem(item.id(), c);
+                    Platform.runLater(() -> {
+                        if (res.success()) {
+                            d.close();
+                            if (onDone != null) onDone.run();
+                        } else {
+                            ok.setDisable(false);
+                            err.setText(res.message());
+                            pw.clear();
+                        }
+                    });
+                } catch (Throwable t) {
+                    Platform.runLater(() -> {
                         ok.setDisable(false);
-                        ok.setText("Unlock");
-                        err.setText(res.message());
-                        err.setVisible(true);
-                        err.setManaged(true);
-                        pw.clear();
-                    }
-                });
+                        err.setText("Error: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                    });
+                }
             });
         };
         ok.setOnAction(e -> run.run());
         pw.setOnAction(e -> run.run());
         btns.getChildren().addAll(cancel, ok);
-
-        box.getChildren().addAll(Icons.fill(Icons.LOCK, 30, Icons.PURPLE), title, sub, pw, err, forgot, btns);
-        d.setScene(styledScene(box, 440, 310));
+        box.getChildren().addAll(Icons.fill(Icons.UNLOCK, 30, Icons.PURPLE), title, sub, pw, err, btns);
+        d.setScene(styledScene(box, 440, 290));
         d.show();
     }
 
-    private void showChangePasswordDialog(ProtectedItem item) {
-        Stage d = modalStage("Change Password — " + item.name(), 440, 320);
+    /**
+     * Distinct Permanent Unlock action: restores original NTFS ACLs permanently and removes protection.
+     */
+    public static void showPermanentUnlockDialog(AppContext ctx, Window owner, ProtectedItem item, Runnable onDone) {
+        Stage d = new Stage();
+        if (owner != null) d.initOwner(owner);
+        d.initModality(Modality.WINDOW_MODAL);
+        d.setTitle("Permanent Unlock — " + item.name());
+        d.setResizable(false);
+
         VBox box = new VBox(12);
         box.getStyleClass().add("app-root");
         box.setPadding(new Insets(24));
 
-        Label title = new Label("Change Password: " + item.name());
+        Label title = new Label("Permanently Unlock \"" + item.name() + "\"?");
+        title.setWrapText(true);
         title.setStyle("-fx-font-size: 16px; -fx-font-weight: bold; -fx-text-fill: #F2EDF8;");
-        Controls.SecretInput cur = new Controls.SecretInput("Current password");
-        Controls.SecretInput np = new Controls.SecretInput("New password (min. 8 characters)");
-        Controls.SecretInput cp = new Controls.SecretInput("Confirm new password");
+        Label desc = new Label("Unlike temporary View, Permanent Unlock restores original NTFS permissions permanently and removes this item from FilzaLock protection. Your files will NOT be deleted.");
+        desc.setWrapText(true);
+        desc.setStyle("-fx-text-fill: #A69BAD; -fx-font-size: 12.5px;");
+        Controls.SecretInput pw = new Controls.SecretInput("Enter item PIN or password to confirm");
         Label err = new Label();
         err.setStyle("-fx-text-fill: #E98B9C; -fx-font-size: 12px;");
 
@@ -400,14 +641,71 @@ public final class MyLocksView extends BorderPane {
         Button cancel = new Button("Cancel");
         cancel.getStyleClass().add("btn-secondary");
         cancel.setOnAction(e -> d.close());
-        Button save = new Button("Update Password");
+        Button remove = new Button("Permanent Unlock");
+        remove.getStyleClass().add("btn-danger");
+        Runnable run = () -> {
+            char[] c = pw.getChars();
+            remove.setDisable(true);
+            ctx.getBackgroundExecutor().submit(() -> {
+                try {
+                    LockService.OperationResult res = ctx.getLockService().removeProtection(item.id(), c);
+                    Platform.runLater(() -> {
+                        if (res.success()) {
+                            d.close();
+                            if (onDone != null) onDone.run();
+                            if (owner != null) {
+                                Controls.showInfo(owner, "Permanent Unlock Complete", "Protection Removed", res.message());
+                            }
+                        } else {
+                            remove.setDisable(false);
+                            err.setText(res.message());
+                            pw.clear();
+                        }
+                    });
+                } catch (Throwable t) {
+                    Platform.runLater(() -> {
+                        remove.setDisable(false);
+                        err.setText("Error: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                    });
+                }
+            });
+        };
+        remove.setOnAction(e -> run.run());
+        pw.setOnAction(e -> run.run());
+        btns.getChildren().addAll(cancel, remove);
+        box.getChildren().addAll(title, desc, pw, err, btns);
+        d.setScene(styledScene(box, 470, 290));
+        d.show();
+        Platform.runLater(pw::focusInput);
+    }
+
+    private void showChangePasswordDialog(ProtectedItem item) {
+        Stage d = modalStage("Change PIN / Password — " + item.name(), 440, 320);
+        VBox box = new VBox(12);
+        box.getStyleClass().add("app-root");
+        box.setPadding(new Insets(24));
+
+        Label title = new Label("Change PIN / Password: " + item.name());
+        title.setStyle("-fx-font-size: 16px; -fx-font-weight: bold; -fx-text-fill: #F2EDF8;");
+        Controls.SecretInput cur = new Controls.SecretInput("Current PIN / password");
+        Controls.SecretInput np = new Controls.SecretInput("New PIN / password (min. 6 characters)");
+        Controls.SecretInput cp = new Controls.SecretInput("Confirm new PIN / password");
+        Label err = new Label();
+        err.setStyle("-fx-text-fill: #E98B9C; -fx-font-size: 12px;");
+
+        HBox btns = new HBox(10);
+        btns.setAlignment(Pos.CENTER_RIGHT);
+        Button cancel = new Button("Cancel");
+        cancel.getStyleClass().add("btn-secondary");
+        cancel.setOnAction(e -> d.close());
+        Button save = new Button("Update");
         save.getStyleClass().add("btn-primary");
         save.setOnAction(e -> {
             char[] a = cur.getChars(), b = np.getChars(), c = cp.getChars();
             LockService.OperationResult res = ctx.getLockService().changeItemPassword(item.id(), a, b, c);
             if (res.success()) {
                 d.close();
-                Controls.showInfo(getScene().getWindow(), "Updated", "Password Changed", res.message());
+                Controls.showInfo(getScene().getWindow(), "Updated", "PIN / Password Changed", res.message());
             } else {
                 err.setText(res.message());
             }
@@ -418,19 +716,24 @@ public final class MyLocksView extends BorderPane {
         d.show();
     }
 
-    private void showRecoverDialog(ProtectedItem item) {
-        Stage d = modalStage("Recover Password — " + item.name(), 460, 330);
+    public static void showRecoverDialog(AppContext ctx, Window owner, ProtectedItem item, Runnable onDone) {
+        Stage d = new Stage();
+        if (owner != null) d.initOwner(owner);
+        d.initModality(Modality.WINDOW_MODAL);
+        d.setTitle("Recover PIN / Password — " + item.name());
+        d.setResizable(false);
+
         VBox box = new VBox(12);
         box.getStyleClass().add("app-root");
         box.setPadding(new Insets(24));
 
-        Label title = new Label("Reset Password via Item Recovery Key");
+        Label title = new Label("Reset PIN / Password via Recovery Key");
         title.setStyle("-fx-font-size: 16px; -fx-font-weight: bold; -fx-text-fill: #F2EDF8;");
         TextField keyField = new TextField();
         keyField.setPromptText("FLK-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX");
         keyField.getStyleClass().add("mono");
-        Controls.SecretInput np = new Controls.SecretInput("New item password (min. 8 characters)");
-        Controls.SecretInput cp = new Controls.SecretInput("Confirm new item password");
+        Controls.SecretInput np = new Controls.SecretInput("New PIN / password (min. 6 characters)");
+        Controls.SecretInput cp = new Controls.SecretInput("Confirm new PIN / password");
         Label err = new Label();
         err.setStyle("-fx-text-fill: #E98B9C; -fx-font-size: 12px;");
 
@@ -439,7 +742,7 @@ public final class MyLocksView extends BorderPane {
         Button cancel = new Button("Cancel");
         cancel.getStyleClass().add("btn-secondary");
         cancel.setOnAction(e -> d.close());
-        Button ok = new Button("Reset Password");
+        Button ok = new Button("Reset");
         ok.getStyleClass().add("btn-primary");
         ok.setOnAction(e -> {
             char[] a = np.getChars(), b = cp.getChars();
@@ -454,8 +757,10 @@ public final class MyLocksView extends BorderPane {
                     .resetItemPasswordWithRecoveryKey(item.id(), keyField.getText(), a, b);
             if (res.success()) {
                 d.close();
-                refresh();
-                Controls.showInfo(getScene().getWindow(), "Recovered", "Password Reset", res.message());
+                if (onDone != null) onDone.run();
+                if (owner != null) {
+                    Controls.showInfo(owner, "Recovered", "PIN / Password Reset", res.message());
+                }
             } else {
                 err.setText(res.message());
             }
@@ -463,45 +768,6 @@ public final class MyLocksView extends BorderPane {
         btns.getChildren().addAll(cancel, ok);
         box.getChildren().addAll(title, new Label("Item Recovery Key"), keyField, np, cp, err, btns);
         d.setScene(styledScene(box, 460, 350));
-        d.show();
-    }
-
-    private void showRemoveProtectionDialog(ProtectedItem item) {
-        Stage d = modalStage("Remove Protection — " + item.name(), 450, 270);
-        VBox box = new VBox(12);
-        box.getStyleClass().add("app-root");
-        box.setPadding(new Insets(24));
-
-        Label title = new Label("Remove Protection from \"" + item.name() + "\"?");
-        title.setStyle("-fx-font-size: 16px; -fx-font-weight: bold; -fx-text-fill: #F2EDF8;");
-        Label desc = new Label("Original NTFS permissions will be restored and verified. Your files will NOT be deleted.");
-        desc.setWrapText(true);
-        desc.setStyle("-fx-text-fill: #A69BAD; -fx-font-size: 12.5px;");
-        Controls.SecretInput pw = new Controls.SecretInput("Enter item password to confirm");
-        Label err = new Label();
-        err.setStyle("-fx-text-fill: #E98B9C; -fx-font-size: 12px;");
-
-        HBox btns = new HBox(10);
-        btns.setAlignment(Pos.CENTER_RIGHT);
-        Button cancel = new Button("Cancel");
-        cancel.getStyleClass().add("btn-secondary");
-        cancel.setOnAction(e -> d.close());
-        Button remove = new Button("Restore & Remove");
-        remove.getStyleClass().add("btn-danger");
-        remove.setOnAction(e -> {
-            char[] c = pw.getChars();
-            LockService.OperationResult res = ctx.getLockService().removeProtection(item.id(), c);
-            if (res.success()) {
-                d.close();
-                refresh();
-                Controls.showInfo(getScene().getWindow(), "Protection Removed", "Complete", res.message());
-            } else {
-                err.setText(res.message());
-            }
-        });
-        btns.getChildren().addAll(cancel, remove);
-        box.getChildren().addAll(title, desc, pw, err, btns);
-        d.setScene(styledScene(box, 450, 270));
         d.show();
     }
 
@@ -517,7 +783,7 @@ public final class MyLocksView extends BorderPane {
         TextArea info = new TextArea(
                 "Type: " + item.itemType().getDisplayName() + "\n"
                         + "Protection Mode: " + item.protectionMode().getDisplayName() + "\n"
-                        + "Status: " + item.status().getDisplayName() + "\n"
+                        + "Status: " + (item.status() == LockStatus.UNLOCKED ? "Unlocked (Viewing)" : item.status().getDisplayName()) + "\n"
                         + "Path: " + item.path() + "\n"
                         + "Size: " + FormatUtils.formatBytes(item.sizeBytes()) + "\n"
                         + "Filesystem: " + (item.filesystem() != null ? item.filesystem() : "Unknown") + "\n"

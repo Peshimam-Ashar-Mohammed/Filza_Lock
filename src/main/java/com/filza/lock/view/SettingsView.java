@@ -173,7 +173,7 @@ public final class SettingsView extends BorderPane {
         Label t1 = new Label("Change Master Password");
         t1.getStyleClass().add("section-title");
         Controls.SecretInput cur = new Controls.SecretInput("Current master password");
-        Controls.SecretInput np = new Controls.SecretInput("New master password (min. 8 characters)");
+        Controls.SecretInput np = new Controls.SecretInput("New master PIN / password (min. 6 characters)");
         Controls.SecretInput cp = new Controls.SecretInput("Confirm new master password");
         Button updatePw = new Button("Update Master Password");
         updatePw.getStyleClass().add("btn-primary");
@@ -304,7 +304,7 @@ public final class SettingsView extends BorderPane {
 
         card.getChildren().addAll(
                 settingRow("Windows Explorer Context Menu",
-                        "Adds 'Lock with FilzaLock', 'Unlock with FilzaLock', and 'Open FilzaLock' under HKCU (no admin required).",
+                        "Adds 'View with FilzaLock (PIN)', 'Lock with FilzaLock', 'Unlock with FilzaLock', and 'Open FilzaLock' under HKCU (no admin required).",
                         menuToggle),
                 new Separator(),
                 statusLbl,
@@ -312,7 +312,7 @@ public final class SettingsView extends BorderPane {
         );
 
         body.getChildren().addAll(card, Controls.infoBanner(
-                "Note: Context-menu integration invokes FilzaLock for explicit lock/unlock actions. It cannot intercept every OS file open operation; NTFS ACLs enforce Standard Lock access restrictions.",
+                "Note: Windows blocks double-clicking raw NTFS-locked files with Access Denied (intercepting arbitrary double-clicks requires a signed kernel driver). Use Right-Click → 'View with FilzaLock (PIN)' or double-click inside FilzaLock's Dashboard / My Locks.",
                 "banner-warning", Icons.ALERT, Icons.WARNING
         ));
     }

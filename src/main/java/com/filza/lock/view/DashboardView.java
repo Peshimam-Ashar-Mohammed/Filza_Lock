@@ -2,15 +2,19 @@ package com.filza.lock.view;
 
 import com.filza.lock.app.AppContext;
 import com.filza.lock.model.ActivityLogEntry;
+import com.filza.lock.model.AppSettings;
 import com.filza.lock.model.EncryptedVault;
+import com.filza.lock.model.ItemType;
 import com.filza.lock.model.LockStatus;
 import com.filza.lock.model.ProtectedItem;
 import com.filza.lock.util.FormatUtils;
+import javafx.application.Platform;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.control.ScrollPane;
+import javafx.scene.layout.ColumnConstraints;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
@@ -22,7 +26,8 @@ import java.time.temporal.ChronoUnit;
 import java.util.List;
 
 /**
- * Dashboard populated exclusively from live SQLite records (zero hardcoded demo metrics).
+ * Dashboard populated exclusively from live SQLite records, with direct Android App Lock-style
+ * View (PIN), Relock, and Permanent Unlock controls.
  */
 public final class DashboardView extends ScrollPane {
     private final AppContext ctx;
@@ -30,7 +35,7 @@ public final class DashboardView extends ScrollPane {
     private final Runnable onNavigateMyLocks;
     private final Runnable onNavigateVaults;
     private final Runnable onOpenCreateVault;
-    private final VBox content = new VBox(22);
+    private final VBox content = new VBox(20);
 
     public DashboardView(
             AppContext ctx,
@@ -46,7 +51,7 @@ public final class DashboardView extends ScrollPane {
         this.onOpenCreateVault = onOpenCreateVault;
 
         setFitToWidth(true);
-        content.setPadding(new Insets(26, 30, 30, 30));
+        content.setPadding(new Insets(24, 28, 28, 28));
         content.setStyle("-fx-background-color: #100D16;");
         setContent(content);
         refresh();
@@ -70,7 +75,7 @@ public final class DashboardView extends ScrollPane {
         VBox titleCol = new VBox(3);
         Label title = new Label("Dashboard");
         title.getStyleClass().add("page-title");
-        Label subtitle = new Label("Overview of your protected files, encrypted vaults, and recent security activity.");
+        Label subtitle = new Label("View protected items with your PIN, relock them, or manage vaults.");
         subtitle.getStyleClass().add("page-subtitle");
         titleCol.getChildren().addAll(title, subtitle);
 
@@ -94,18 +99,19 @@ public final class DashboardView extends ScrollPane {
         stats.setHgap(14);
         stats.setVgap(14);
         for (int i = 0; i < 4; i++) {
-            javafx.scene.layout.ColumnConstraints cc = new javafx.scene.layout.ColumnConstraints();
+            ColumnConstraints cc = new ColumnConstraints();
             cc.setPercentWidth(25);
             cc.setHgrow(Priority.ALWAYS);
             stats.getColumnConstraints().add(cc);
         }
         stats.add(statCard(Icons.FOLDER, Icons.PURPLE, String.valueOf(items.size()), "Total Protected"), 0, 0);
         stats.add(statCard(Icons.LOCK, Icons.DANGER, String.valueOf(lockedCount), "Locked Items"), 1, 0);
-        stats.add(statCard(Icons.UNLOCK, Icons.SUCCESS, String.valueOf(unlockedCount), "Unlocked Items"), 2, 0);
+        stats.add(statCard(Icons.EYE, Icons.SUCCESS, String.valueOf(unlockedCount), "Viewing (Unlocked)"), 2, 0);
         stats.add(statCard(Icons.VAULT, Icons.LAVENDER, String.valueOf(vaults.size()), "Encrypted Vaults"), 3, 0);
 
-        // Security status banner
+        // Security / Explorer integration banner
         HBox secBanner;
+        boolean menuRegistered = ctx.getExplorerService().isAvailable() && ctx.getExplorerService().isContextMenuRegistered();
         if (errorCount > 0) {
             secBanner = Controls.infoBanner(
                     errorCount + " item(s) need attention (missing path or ACL status error). Open My Locks to inspect.",
@@ -116,16 +122,126 @@ public final class DashboardView extends ScrollPane {
                     failures24h + " failed authentication attempts recorded in the last 24 hours. Review Activity Logs.",
                     "banner-warning", Icons.ALERT, Icons.WARNING
             );
+        } else if (ctx.getExplorerService().isAvailable() && !menuRegistered) {
+            secBanner = Controls.infoBanner(
+                    "Tip: Enable Windows Explorer integration to right-click any locked file and select 'View with FilzaLock (PIN)'. (Windows blocks double-clicking raw NTFS-locked files without a kernel driver.)",
+                    "banner-info", Icons.INFO, Icons.LAVENDER
+            );
+            Button enableBtn = new Button("Enable Right-Click Menu");
+            enableBtn.getStyleClass().add("btn-primary");
+            enableBtn.setPadding(new Insets(5, 12, 5, 12));
+            enableBtn.setOnAction(e -> {
+                try {
+                    AppSettings s = ctx.getSettingsService().getSettings();
+                    ctx.getSettingsService().update(new AppSettings(
+                            s.startWithWindows(), s.minimizeToTray(), s.autoLockMinutes(),
+                            s.notificationsEnabled(), s.theme(), true,
+                            s.maxFailedAttempts(), s.lockoutSeconds(), s.kdfIterations(), s.defaultBackupDirectory()
+                    ));
+                    refresh();
+                } catch (Exception ex) {
+                    Controls.showError(getScene().getWindow(), "Integration Failed", ex.getMessage());
+                }
+            });
+            secBanner.getChildren().add(enableBtn);
         } else {
             String autoLockText = ctx.getSettingsService().getSettings().autoLockMinutes() > 0
                     ? "Auto-lock active (" + ctx.getSettingsService().getSettings().autoLockMinutes() + " min)."
                     : "Auto-lock disabled.";
             secBanner = Controls.infoBanner(
-                    "Security status nominal. Explorer integration: "
-                            + (ctx.getExplorerService().isContextMenuRegistered() ? "Enabled" : "Disabled")
+                    "Security status nominal. Explorer menu: "
+                            + (menuRegistered ? "Enabled (Right-click → View with FilzaLock)" : "Unavailable")
                             + " · " + autoLockText,
                     "banner-success", Icons.SHIELD, Icons.SUCCESS
             );
+        }
+
+        // Protected Items panel directly on Dashboard (View with PIN / Relock / Permanent Unlock)
+        VBox protectedCard = new VBox(10);
+        protectedCard.getStyleClass().add("surface-card");
+        HBox pcHeader = new HBox(10);
+        pcHeader.setAlignment(Pos.CENTER_LEFT);
+        Label pcTitle = new Label("Protected Items — Quick View");
+        pcTitle.getStyleClass().add("section-title");
+        Region pcSp = new Region();
+        HBox.setHgrow(pcSp, Priority.ALWAYS);
+        if (unlockedCount > 0) {
+            Button relockAllBtn = new Button("Relock All Viewing (" + unlockedCount + ")");
+            relockAllBtn.getStyleClass().add("btn-secondary");
+            relockAllBtn.setGraphic(Icons.fill(Icons.LOCK, 13, Icons.LAVENDER));
+            relockAllBtn.setOnAction(e -> ctx.getBackgroundExecutor().submit(() -> {
+                ctx.getLockService().relockAllUnlocked();
+                Platform.runLater(this::refresh);
+            }));
+            pcHeader.getChildren().add(relockAllBtn);
+        }
+        Button manageAllBtn = new Button("View All →");
+        manageAllBtn.getStyleClass().add("accent-link");
+        manageAllBtn.setOnAction(e -> onNavigateMyLocks.run());
+        pcHeader.getChildren().addAll(pcTitle, pcSp, manageAllBtn);
+        protectedCard.getChildren().add(pcHeader);
+
+        if (items.isEmpty()) {
+            Label empty = new Label("No protected items yet. Click 'Lock File / Folder' to protect a file with a 6+ char PIN or password.");
+            empty.getStyleClass().add("muted-text");
+            protectedCard.getChildren().add(empty);
+        } else {
+            int limit = Math.min(items.size(), 6);
+            for (int i = 0; i < limit; i++) {
+                ProtectedItem item = items.get(i);
+                HBox row = new HBox(10);
+                row.setAlignment(Pos.CENTER_LEFT);
+                row.setPadding(new Insets(9, 12, 9, 12));
+                row.setStyle("-fx-background-color: #171220; -fx-background-radius: 6; -fx-border-color: #2B1F38; -fx-border-radius: 6;");
+
+                boolean isDir = item.itemType() == ItemType.FOLDER;
+                VBox meta = new VBox(2);
+                Label nm = new Label(item.name());
+                nm.setStyle("-fx-text-fill: #F2EDF8; -fx-font-weight: bold; -fx-font-size: 13px;");
+                Label pth = new Label(FormatUtils.truncateMiddle(item.path(), 54));
+                pth.getStyleClass().add("mono");
+                pth.setStyle("-fx-text-fill: #8E8398; -fx-font-size: 11px;");
+                meta.getChildren().addAll(nm, pth);
+                HBox.setHgrow(meta, Priority.ALWAYS);
+
+                Label badge = Controls.statusBadge(item.status());
+                if (item.status() == LockStatus.UNLOCKED) badge.setText("● Viewing");
+
+                Button viewBtn = new Button("View (PIN)");
+                viewBtn.getStyleClass().add("btn-primary");
+                viewBtn.setPadding(new Insets(5, 11, 5, 11));
+                viewBtn.setOnAction(e -> MyLocksView.showViewDialog(ctx, getScene().getWindow(), item, this::refresh));
+
+                row.getChildren().addAll(
+                        Icons.fill(isDir ? Icons.FOLDER : Icons.FILE, 18, isDir ? Icons.WARNING : Icons.LAVENDER),
+                        meta, badge, viewBtn
+                );
+
+                if (item.status() == LockStatus.UNLOCKED) {
+                    Button relockBtn = new Button("Relock");
+                    relockBtn.getStyleClass().add("btn-secondary");
+                    relockBtn.setPadding(new Insets(5, 10, 5, 10));
+                    relockBtn.setOnAction(e -> ctx.getBackgroundExecutor().submit(() -> {
+                        var res = ctx.getLockService().relockItem(item.id());
+                        Platform.runLater(() -> {
+                            refresh();
+                            if (!res.success() && getScene() != null) {
+                                Controls.showError(getScene().getWindow(), "Relock Failed",
+                                        res.message() + "\nClose the viewer app first if it holds the file open.");
+                            }
+                        });
+                    }));
+                    row.getChildren().add(relockBtn);
+                }
+
+                Button permBtn = new Button("Permanent Unlock");
+                permBtn.getStyleClass().add("btn-icon");
+                permBtn.setStyle("-fx-text-fill: #F4A6B4; -fx-font-size: 11.5px;");
+                permBtn.setOnAction(e -> MyLocksView.showPermanentUnlockDialog(ctx, getScene().getWindow(), item, this::refresh));
+                row.getChildren().add(permBtn);
+
+                protectedCard.getChildren().add(row);
+            }
         }
 
         // Quick Actions
@@ -136,15 +252,15 @@ public final class DashboardView extends ScrollPane {
         qaGrid.setHgap(14);
         qaGrid.setVgap(14);
         for (int i = 0; i < 4; i++) {
-            javafx.scene.layout.ColumnConstraints cc = new javafx.scene.layout.ColumnConstraints();
+            ColumnConstraints cc = new ColumnConstraints();
             cc.setPercentWidth(25);
             cc.setHgrow(Priority.ALWAYS);
             qaGrid.getColumnConstraints().add(cc);
         }
-        qaGrid.add(quickActionCard(Icons.PLUS, "Lock File / Folder", "Protect with Standard Lock", onOpenLockDialog), 0, 0);
-        qaGrid.add(quickActionCard(Icons.UNLOCK, "Unlock Item", "Open My Locks to unlock", onNavigateMyLocks), 1, 0);
+        qaGrid.add(quickActionCard(Icons.PLUS, "Lock File / Folder", "Protect with 6+ char PIN", onOpenLockDialog), 0, 0);
+        qaGrid.add(quickActionCard(Icons.EYE, "My Locks", "View, relock & unlock", onNavigateMyLocks), 1, 0);
         qaGrid.add(quickActionCard(Icons.VAULT, "Create Encrypted Vault", "AES-256-GCM container", onOpenCreateVault), 2, 0);
-        qaGrid.add(quickActionCard(Icons.FOLDER, "View My Locks", "Search & manage items", onNavigateMyLocks), 3, 0);
+        qaGrid.add(quickActionCard(Icons.SHIELD, "Encrypted Vaults", "Manage encrypted data", onNavigateVaults), 3, 0);
 
         // Recent Activity card
         VBox activityCard = new VBox(12);
@@ -196,7 +312,7 @@ public final class DashboardView extends ScrollPane {
             }
         }
 
-        content.getChildren().addAll(header, stats, secBanner, qaTitle, qaGrid, activityCard);
+        content.getChildren().addAll(header, stats, secBanner, protectedCard, qaTitle, qaGrid, activityCard);
     }
 
     private VBox statCard(String icon, String color, String value, String label) {

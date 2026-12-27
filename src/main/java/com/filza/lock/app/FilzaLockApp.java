@@ -47,14 +47,14 @@ public final class FilzaLockApp extends Application {
         stage.setTitle("FilzaLock — Lock. Protect. Control.");
         loadWindowIcon(stage);
 
-        // Explorer context-menu quick-action mode (--action=lock|unlock --path=...)
+        // Explorer context-menu quick-action mode (--action=view|lock|unlock --path=...)
         if (cliArgs.isExplorerAction()) {
             ExplorerAuthView explorerView = new ExplorerAuthView(
                     ctx, cliArgs.action(), cliArgs.targetPath(), () -> {
                         shutdown();
                         Platform.exit();
                     });
-            Scene s = createStyledScene(explorerView, 540, 400);
+            Scene s = createStyledScene(explorerView, 560, 440);
             stage.setResizable(false);
             stage.setScene(s);
             stage.show();

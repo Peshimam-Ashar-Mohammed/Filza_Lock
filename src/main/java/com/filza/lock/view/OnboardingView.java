@@ -126,7 +126,7 @@ public final class OnboardingView extends BorderPane {
         subtitle.setStyle("-fx-text-fill: #A69BAD; -fx-font-size: 12.5px; -fx-text-alignment: center;");
         titleBlock.getChildren().addAll(Icons.fill(Icons.LOCK, 30, Icons.PURPLE), title, subtitle);
 
-        Controls.SecretInput pwInput = new Controls.SecretInput("Enter master password (min. 8 characters)");
+        Controls.SecretInput pwInput = new Controls.SecretInput("Enter master PIN or password (min. 6 characters)");
         Controls.SecretInput confirmInput = new Controls.SecretInput("Confirm master password");
         Controls.PasswordStrengthMeter meter = new Controls.PasswordStrengthMeter();
         Label errorLabel = new Label();

@@ -205,6 +205,88 @@ public final class LockService {
         }
     }
 
+    public OperationResult openItemInSystemApp(ProtectedItem item) {
+        if (item == null) return OperationResult.fail("Item not found.");
+        Path path = Paths.get(item.path());
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            return OperationResult.fail("File or folder no longer exists on disk: " + item.path());
+        }
+        try {
+            if (java.awt.Desktop.isDesktopSupported()
+                    && java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.OPEN)) {
+                java.awt.Desktop.getDesktop().open(path.toFile());
+                return OperationResult.ok("Opened \"" + item.name() + "\".", item);
+            }
+        } catch (Exception ex) {
+            log.warn("Desktop.open failed for {}, falling back to explorer.exe: {}", path, ex.getMessage());
+        }
+        try {
+            if (WindowsFilesystemUtil.isWindows()) {
+                new ProcessBuilder("explorer.exe", path.toAbsolutePath().normalize().toString()).start();
+                return OperationResult.ok("Opened \"" + item.name() + "\".", item);
+            }
+            return OperationResult.fail("No supported desktop opener available.");
+        } catch (Exception ex) {
+            return OperationResult.fail("Could not open item: " + ex.getMessage(), item);
+        }
+    }
+
+    /**
+     * Android App Lock-style temporary view: verifies PIN/password, temporarily restores NTFS ACL,
+     * and opens the file/folder in its default Windows application. Keeps protection managed so the
+     * user can relock with one click after viewing.
+     */
+    public OperationResult unlockAndView(String itemId, char[] password) {
+        ProtectedItem existing = repository.findById(itemId).orElse(null);
+        if (existing == null) {
+            SensitiveData.wipe(password);
+            return OperationResult.fail("Protected item not found.");
+        }
+        OperationResult unlockRes;
+        if (existing.status() == LockStatus.UNLOCKED) {
+            // Still require PIN/password verification before opening!
+            boolean ok = hasher.verify(password, existing.passwordVerifier());
+            SensitiveData.wipe(password);
+            if (!ok) {
+                activityLog.record(ActivityEventType.ITEM_UNLOCK_FAILED, existing.name(), existing.path(),
+                        "DENIED", "Incorrect PIN/password supplied for viewing.");
+                return OperationResult.fail("Incorrect PIN / password for \"" + existing.name() + "\".");
+            }
+            unlockRes = OperationResult.ok("Verified.", existing);
+        } else {
+            unlockRes = unlockItem(itemId, password);
+            if (!unlockRes.success()) {
+                return unlockRes;
+            }
+        }
+        OperationResult openRes = openItemInSystemApp(unlockRes.item());
+        if (!openRes.success()) {
+            return OperationResult.ok(
+                    "Unlocked \"" + unlockRes.item().name() + "\", but auto-open failed: " + openRes.message(),
+                    unlockRes.item()
+            );
+        }
+        return OperationResult.ok(
+                "Opened \"" + unlockRes.item().name() + "\" for temporary viewing. Click Relock when done.",
+                unlockRes.item()
+        );
+    }
+
+    /**
+     * Relocks every currently unlocked (temporarily viewed) item.
+     */
+    public int relockAllUnlocked() {
+        int count = 0;
+        for (ProtectedItem item : repository.findAll()) {
+            if (item.status() == LockStatus.UNLOCKED) {
+                if (relockItem(item.id()).success()) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
     public OperationResult unlockItem(String itemId, char[] password) {
         try {
             synchronized (operationLock) {

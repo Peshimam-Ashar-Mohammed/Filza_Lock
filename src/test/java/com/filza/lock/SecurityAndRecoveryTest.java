@@ -37,8 +37,9 @@ class SecurityAndRecoveryTest {
 
     @Test
     void passwordPolicyStrength() {
-        assertNotNull(PasswordPolicy.validate("short".toCharArray(), "short".toCharArray()));
-        assertNotNull(PasswordPolicy.validate("ValidPass1!".toCharArray(), "Mismatch1!".toCharArray()));
+        assertNotNull(PasswordPolicy.validate("12345".toCharArray(), "12345".toCharArray()));
+        assertNull(PasswordPolicy.validate("123456".toCharArray(), "123456".toCharArray()));
+        assertNotNull(PasswordPolicy.validate("Valid1".toCharArray(), "Mismat".toCharArray()));
         assertNull(PasswordPolicy.validate("ValidPass1!".toCharArray(), "ValidPass1!".toCharArray()));
 
         assertEquals(PasswordPolicy.Strength.WEAK, PasswordPolicy.evaluateStrength("12345".toCharArray()));

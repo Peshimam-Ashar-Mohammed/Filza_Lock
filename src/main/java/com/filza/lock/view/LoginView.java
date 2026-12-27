@@ -131,7 +131,7 @@ public final class LoginView extends BorderPane {
         keyField.setPromptText("FLK-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX");
         keyField.getStyleClass().add("mono");
 
-        Controls.SecretInput newPw = new Controls.SecretInput("New master password (min. 8 characters)");
+        Controls.SecretInput newPw = new Controls.SecretInput("New master PIN / password (min. 6 characters)");
         Controls.SecretInput confirmPw = new Controls.SecretInput("Confirm new master password");
 
         Label errLabel = new Label();

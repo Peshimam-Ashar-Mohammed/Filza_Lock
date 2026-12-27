@@ -3,7 +3,7 @@ package com.filza.lock.security;
 import java.util.Arrays;
 
 public final class PasswordPolicy {
-    public static final int MIN_LENGTH = 8;
+    public static final int MIN_LENGTH = 6;
 
     public enum Strength {
         EMPTY(0, "Empty"),
@@ -33,13 +33,13 @@ public final class PasswordPolicy {
 
     public static String validate(char[] password, char[] confirmation) {
         if (password == null || password.length == 0) {
-            return "Password cannot be empty.";
+            return "PIN or password cannot be empty.";
         }
         if (password.length < MIN_LENGTH) {
-            return "Password must be at least " + MIN_LENGTH + " characters long.";
+            return "PIN or password must be at least " + MIN_LENGTH + " characters long.";
         }
         if (confirmation != null && !Arrays.equals(password, confirmation)) {
-            return "Passwords do not match.";
+            return "PINs / passwords do not match.";
         }
         return null;
     }
@@ -62,6 +62,7 @@ public final class PasswordPolicy {
         int len = password.length;
 
         int points = 0;
+        if (len >= 6) points++;
         if (len >= 8) points++;
         if (len >= 12) points++;
         if (len >= 16) points++;

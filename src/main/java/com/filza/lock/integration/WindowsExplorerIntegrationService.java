@@ -22,9 +22,11 @@ public final class WindowsExplorerIntegrationService implements ExplorerIntegrat
     private static final String RUN_VALUE = "FilzaLock";
 
     private static final List<String> MENU_KEYS = List.of(
+            "Software\\Classes\\*\\shell\\FilzaLock.View",
             "Software\\Classes\\*\\shell\\FilzaLock.Lock",
             "Software\\Classes\\*\\shell\\FilzaLock.Unlock",
             "Software\\Classes\\*\\shell\\FilzaLock.Open",
+            "Software\\Classes\\Directory\\shell\\FilzaLock.View",
             "Software\\Classes\\Directory\\shell\\FilzaLock.Lock",
             "Software\\Classes\\Directory\\shell\\FilzaLock.Unlock",
             "Software\\Classes\\Directory\\shell\\FilzaLock.Open",
@@ -53,6 +55,8 @@ public final class WindowsExplorerIntegrationService implements ExplorerIntegrat
         String baseCmd = resolveBaseCommand();
         String iconValue = resolveIconPath();
 
+        registerEntry("Software\\Classes\\*\\shell\\FilzaLock.View",
+                "View with FilzaLock (PIN)", iconValue, baseCmd + " --action=view --path=\"%1\"");
         registerEntry("Software\\Classes\\*\\shell\\FilzaLock.Lock",
                 "Lock with FilzaLock", iconValue, baseCmd + " --action=lock --path=\"%1\"");
         registerEntry("Software\\Classes\\*\\shell\\FilzaLock.Unlock",
@@ -60,6 +64,8 @@ public final class WindowsExplorerIntegrationService implements ExplorerIntegrat
         registerEntry("Software\\Classes\\*\\shell\\FilzaLock.Open",
                 "Open FilzaLock", iconValue, baseCmd);
 
+        registerEntry("Software\\Classes\\Directory\\shell\\FilzaLock.View",
+                "View with FilzaLock (PIN)", iconValue, baseCmd + " --action=view --path=\"%1\"");
         registerEntry("Software\\Classes\\Directory\\shell\\FilzaLock.Lock",
                 "Lock with FilzaLock", iconValue, baseCmd + " --action=lock --path=\"%1\"");
         registerEntry("Software\\Classes\\Directory\\shell\\FilzaLock.Unlock",
@@ -170,7 +176,7 @@ public final class WindowsExplorerIntegrationService implements ExplorerIntegrat
             Path javaw = Paths.get(javaHome, "bin", "javaw.exe");
             String javaExe = Files.exists(javaw) ? javaw.toAbsolutePath().toString() : "javaw";
             if (Files.isRegularFile(codeLocation) && codeLocation.toString().endsWith(".jar")) {
-                return "\"" + javaExe + "\" -jar \"" + codeLocation.toAbsolutePath() + "\"";
+                return "\"" + javaExe + "\" -Dprism.lcdtext=false -jar \"" + codeLocation.toAbsolutePath() + "\"";
             }
         } catch (Exception ignored) {}
 
