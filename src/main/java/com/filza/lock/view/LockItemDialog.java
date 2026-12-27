@@ -62,7 +62,7 @@ public final class LockItemDialog {
 
         renderStepModeAndPath();
 
-        Scene scene = new Scene(root, 620, 480);
+        Scene scene = new Scene(root, 660, 520);
         if (Controls.stylesheetUrl() != null) scene.getStylesheets().add(Controls.stylesheetUrl());
         stage.setScene(scene);
         stage.show();
@@ -188,6 +188,18 @@ public final class LockItemDialog {
                         "Symbolic links, junctions, and reparse points cannot be protected with Standard Lock.");
                 return;
             }
+            var existingOpt = ctx.getLockService().findByPath(selectedPath);
+            if (existingOpt.isPresent()) {
+                var existing = existingOpt.get();
+                stage.close();
+                if (!existing.hasDoubleClickLauncher() && com.filza.lock.windows.WindowsFilesystemUtil.isWindows()) {
+                    MyLocksView.showEnableLauncherDialog(ctx, owner, existing, onItemAdded);
+                } else {
+                    Controls.showInfo(owner, "Already Protected", "Item Already Managed",
+                            "\"" + existing.name() + "\" is already locked with a Double-Click PIN Launcher.\nDouble-click it in Windows Explorer to enter your PIN.");
+                }
+                return;
+            }
             FilesystemInfo fs = ctx.getLockService().inspectPath(selectedPath);
             if (!fs.supportsNtfsAcls()) {
                 Controls.showError(stage, "Unsupported Filesystem", fs.reason());
@@ -260,6 +272,7 @@ public final class LockItemDialog {
                         + "The real folder stays on the same drive with NTFS ACLs and is restored atomically on Permanent Unlock."
         );
         launcherHint.setWrapText(true);
+        launcherHint.setMinHeight(Region.USE_PREF_SIZE);
         launcherHint.setStyle("-fx-text-fill: #A69BAD; -fx-font-size: 11.2px;");
         launcherHint.visibleProperty().bind(launcherCheck.selectedProperty());
         launcherHint.managedProperty().bind(launcherCheck.selectedProperty());
@@ -356,7 +369,7 @@ public final class LockItemDialog {
 
         footer.getChildren().addAll(backBtn, sp, lockBtn);
         root.getChildren().addAll(title, pathLbl, pw1, pw2, meter, launcherCheck, launcherHint, recCheck, recBox, notice, errLbl, footer);
-        stage.setHeight(590);
+        stage.setHeight(640);
         Platform.runLater(pw1::focusInput);
     }
 

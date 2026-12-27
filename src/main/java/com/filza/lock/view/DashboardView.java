@@ -124,12 +124,13 @@ public final class DashboardView extends ScrollPane {
             );
         } else if (ctx.getExplorerService().isAvailable() && !menuRegistered) {
             secBanner = Controls.infoBanner(
-                    "Tip: Enable Windows Explorer integration to right-click any locked file and select 'View with FilzaLock (PIN)'. (Windows blocks double-clicking raw NTFS-locked files without a kernel driver.)",
+                    "Enable Windows Explorer right-click menu for 'View with FilzaLock (PIN)'.",
                     "banner-info", Icons.INFO, Icons.LAVENDER
             );
-            Button enableBtn = new Button("Enable Right-Click Menu");
+            Button enableBtn = new Button("Enable Menu");
             enableBtn.getStyleClass().add("btn-primary");
-            enableBtn.setPadding(new Insets(5, 12, 5, 12));
+            enableBtn.setMinWidth(Region.USE_PREF_SIZE);
+            enableBtn.setPadding(new Insets(5, 14, 5, 14));
             enableBtn.setOnAction(e -> {
                 try {
                     AppSettings s = ctx.getSettingsService().getSettings();
@@ -196,30 +197,45 @@ public final class DashboardView extends ScrollPane {
 
                 boolean isDir = item.itemType() == ItemType.FOLDER;
                 VBox meta = new VBox(2);
-                Label nm = new Label(item.name() + (item.hasDoubleClickLauncher() ? "  [PIN Shortcut]" : ""));
+                meta.setMinWidth(140);
+                Label nm = new Label(item.name());
                 nm.setStyle("-fx-text-fill: #F2EDF8; -fx-font-weight: bold; -fx-font-size: 13px;");
-                Label pth = new Label(FormatUtils.truncateMiddle(item.displayPath(), 54));
+                nm.setTextOverrun(javafx.scene.control.OverrunStyle.CENTER_ELLIPSIS);
+                Label pth = new Label(FormatUtils.truncateMiddle(item.displayPath(), 40));
                 pth.getStyleClass().add("mono");
                 pth.setStyle("-fx-text-fill: #8E8398; -fx-font-size: 11px;");
                 meta.getChildren().addAll(nm, pth);
                 HBox.setHgrow(meta, Priority.ALWAYS);
 
                 Label badge = Controls.statusBadge(item.status());
+                badge.setMinWidth(Region.USE_PREF_SIZE);
                 if (item.status() == LockStatus.UNLOCKED) badge.setText("● Viewing");
 
-                Button viewBtn = new Button("View (PIN)");
+                HBox btnGroup = new HBox(6);
+                btnGroup.setAlignment(Pos.CENTER_RIGHT);
+                btnGroup.setMinWidth(Region.USE_PREF_SIZE);
+
+                if (!item.hasDoubleClickLauncher() && ctx.getExplorerService().isAvailable()) {
+                    Button setupPinBtn = new Button("Enable PIN Shortcut");
+                    setupPinBtn.getStyleClass().add("btn-secondary");
+                    setupPinBtn.setMinWidth(Region.USE_PREF_SIZE);
+                    setupPinBtn.setPadding(new Insets(5, 10, 5, 10));
+                    setupPinBtn.setStyle("-fx-border-color: #A970E8; -fx-text-fill: #C9A8F5;");
+                    setupPinBtn.setOnAction(e -> MyLocksView.showEnableLauncherDialog(ctx, getScene().getWindow(), item, this::refresh));
+                    btnGroup.getChildren().add(setupPinBtn);
+                }
+
+                Button viewBtn = new Button("View");
                 viewBtn.getStyleClass().add("btn-primary");
+                viewBtn.setMinWidth(Region.USE_PREF_SIZE);
                 viewBtn.setPadding(new Insets(5, 11, 5, 11));
                 viewBtn.setOnAction(e -> MyLocksView.showViewDialog(ctx, getScene().getWindow(), item, this::refresh));
-
-                row.getChildren().addAll(
-                        Icons.fill(isDir ? Icons.FOLDER : Icons.FILE, 18, isDir ? Icons.WARNING : Icons.LAVENDER),
-                        meta, badge, viewBtn
-                );
+                btnGroup.getChildren().add(viewBtn);
 
                 if (item.status() == LockStatus.UNLOCKED) {
                     Button relockBtn = new Button("Relock");
                     relockBtn.getStyleClass().add("btn-secondary");
+                    relockBtn.setMinWidth(Region.USE_PREF_SIZE);
                     relockBtn.setPadding(new Insets(5, 10, 5, 10));
                     relockBtn.setOnAction(e -> ctx.getBackgroundExecutor().submit(() -> {
                         var res = ctx.getLockService().relockItem(item.id());
@@ -231,14 +247,21 @@ public final class DashboardView extends ScrollPane {
                             }
                         });
                     }));
-                    row.getChildren().add(relockBtn);
+                    btnGroup.getChildren().add(relockBtn);
                 }
 
-                Button permBtn = new Button("Permanent Unlock");
+                Button permBtn = new Button("Remove");
                 permBtn.getStyleClass().add("btn-icon");
+                permBtn.setMinWidth(Region.USE_PREF_SIZE);
+                permBtn.setTooltip(new javafx.scene.control.Tooltip("Permanent Unlock (Remove Protection)"));
                 permBtn.setStyle("-fx-text-fill: #F4A6B4; -fx-font-size: 11.5px;");
                 permBtn.setOnAction(e -> MyLocksView.showPermanentUnlockDialog(ctx, getScene().getWindow(), item, this::refresh));
-                row.getChildren().add(permBtn);
+                btnGroup.getChildren().add(permBtn);
+
+                row.getChildren().addAll(
+                        Icons.fill(isDir ? Icons.FOLDER : Icons.FILE, 18, isDir ? Icons.WARNING : Icons.LAVENDER),
+                        meta, badge, btnGroup
+                );
 
                 protectedCard.getChildren().add(row);
             }

@@ -355,7 +355,7 @@ public final class MyLocksView extends BorderPane {
                 ? "Double-Click PIN Prompt: Active"
                 : "Enable Double-Click PIN Prompt (.lnk)");
         enableLauncher.setDisable(item.hasDoubleClickLauncher());
-        enableLauncher.setOnAction(e -> showEnableLauncherDialog(item));
+        enableLauncher.setOnAction(e -> showEnableLauncherDialog(ctx, getScene().getWindow(), item, this::refresh));
 
         MenuItem permUnlock = new MenuItem("Permanent Unlock (Remove Protection)");
         permUnlock.setOnAction(e -> showPermanentUnlockDialog(ctx, getScene().getWindow(), item, this::refresh));
@@ -778,8 +778,12 @@ public final class MyLocksView extends BorderPane {
         d.show();
     }
 
-    private void showEnableLauncherDialog(ProtectedItem item) {
-        Stage d = modalStage("Enable Double-Click PIN — " + item.name(), 480, 300);
+    public static void showEnableLauncherDialog(AppContext ctx, Window owner, ProtectedItem item, Runnable onDone) {
+        Stage d = new Stage();
+        if (owner != null) d.initOwner(owner);
+        d.initModality(Modality.WINDOW_MODAL);
+        d.setTitle("Enable Double-Click PIN — " + item.name());
+        d.setResizable(false);
         VBox box = new VBox(12);
         box.getStyleClass().add("app-root");
         box.setPadding(new Insets(24));
@@ -790,6 +794,7 @@ public final class MyLocksView extends BorderPane {
                 "Replaces Windows 'Access Denied' when double-clicking \"" + item.name() + "\" with a FilzaLock padlock shortcut that prompts for your PIN, opens the item, and relocks when done.\n\nClose any open windows inside this folder before proceeding."
         );
         desc.setWrapText(true);
+        desc.setMinHeight(Region.USE_PREF_SIZE);
         desc.setStyle("-fx-text-fill: #A69BAD; -fx-font-size: 12px;");
 
         Controls.SecretInput pw = new Controls.SecretInput("Enter item PIN or password to confirm");
@@ -814,13 +819,16 @@ public final class MyLocksView extends BorderPane {
                     Platform.runLater(() -> {
                         if (res.success()) {
                             d.close();
-                            refresh();
-                            Controls.showInfo(getScene().getWindow(), "Enabled", "Double-Click PIN Active", res.message());
+                            if (onDone != null) onDone.run();
+                            if (owner != null) {
+                                Controls.showInfo(owner, "Enabled", "Double-Click PIN Active", res.message());
+                            }
                         } else {
                             enable.setDisable(false);
                             enable.setText("Enable PIN Launcher");
                             err.setText(res.message());
                             pw.clear();
+                            pw.focusInput();
                         }
                     });
                 } catch (Throwable t) {
@@ -836,7 +844,7 @@ public final class MyLocksView extends BorderPane {
         pw.setOnAction(e -> run.run());
         btns.getChildren().addAll(cancel, enable);
         box.getChildren().addAll(title, desc, pw, err, btns);
-        d.setScene(styledScene(box, 480, 310));
+        d.setScene(styledScene(box, 500, 320));
         d.show();
         Platform.runLater(pw::focusInput);
     }
