@@ -65,9 +65,10 @@ public final class WindowsAclService implements FileProtectionProvider {
     private static final String KEEP_CONTROL_MASK = "0x00060080";
 
     private static final String LIMITATION_NOTICE =
-            "Standard Lock uses Windows NTFS Access Control Lists (ACLs). It does not encrypt file contents. "
-                    + "Windows Administrators, the file owner using recovery tools (icacls/takeown), or offline disk "
-                    + "access can bypass Standard Lock. Use Encrypted Vault for confidentiality.";
+            "Standard Lock is a convenience access-control layer using Windows NTFS ACLs (NOT encryption and NOT a hard security boundary). "
+                    + "Because the file owner implicitly retains WRITE_DAC on NTFS (and FilzaLock keeps READ_CONTROL/WRITE_DAC for non-elevated restoration), "
+                    + "the SAME Windows user can restore permissions with icacls/Set-Acl or Explorer's Security tab without the FilzaLock PIN. "
+                    + "Administrators and offline disk access can also bypass it. Use Encrypted Vault (AES-256-GCM) for real confidentiality.";
 
     private interface Advapi32Ext extends StdCallLibrary {
         Advapi32Ext INSTANCE = Native.load("advapi32", Advapi32Ext.class, W32APIOptions.DEFAULT_OPTIONS);

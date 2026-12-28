@@ -130,9 +130,13 @@ public final class WindowsExplorerIntegrationService implements ExplorerIntegrat
                 + " | Startup: " + (startup ? "Enabled" : "Disabled");
     }
 
+    private static final String OWNERSHIP_VALUE = "FilzaLockManaged";
+    private static final String OWNERSHIP_MARKER = "1";
+
     private void registerEntry(String keyPath, String label, String icon, String command) {
         Advapi32Util.registryCreateKey(WinReg.HKEY_CURRENT_USER, keyPath);
         Advapi32Util.registrySetStringValue(WinReg.HKEY_CURRENT_USER, keyPath, "", label);
+        Advapi32Util.registrySetStringValue(WinReg.HKEY_CURRENT_USER, keyPath, OWNERSHIP_VALUE, OWNERSHIP_MARKER);
         if (icon != null && !icon.isBlank()) {
             Advapi32Util.registrySetStringValue(WinReg.HKEY_CURRENT_USER, keyPath, "Icon", icon);
         }
@@ -144,6 +148,21 @@ public final class WindowsExplorerIntegrationService implements ExplorerIntegrat
     private void deleteKeyRecursively(String keyPath) {
         try {
             if (!Advapi32Util.registryKeyExists(WinReg.HKEY_CURRENT_USER, keyPath)) {
+                return;
+            }
+            // Verify FilzaLock ownership before deleting any registry key
+            boolean owned = false;
+            try {
+                if (Advapi32Util.registryValueExists(WinReg.HKEY_CURRENT_USER, keyPath, OWNERSHIP_VALUE)) {
+                    owned = OWNERSHIP_MARKER.equals(
+                            Advapi32Util.registryGetStringValue(WinReg.HKEY_CURRENT_USER, keyPath, OWNERSHIP_VALUE));
+                } else {
+                    String defVal = Advapi32Util.registryGetStringValue(WinReg.HKEY_CURRENT_USER, keyPath, "");
+                    owned = defVal != null && defVal.contains("FilzaLock");
+                }
+            } catch (Exception ignored) {}
+            if (!owned) {
+                log.warn("Refusing to delete registry key not owned by FilzaLock: {}", keyPath);
                 return;
             }
             String cmdKey = keyPath + "\\command";
