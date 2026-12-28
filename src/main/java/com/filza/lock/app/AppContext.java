@@ -71,27 +71,35 @@ public final class AppContext implements AutoCloseable {
 
         BruteForceGuard guard = new BruteForceGuard(
                 initialSettings.maxFailedAttempts(), initialSettings.lockoutSeconds());
+        com.filza.lock.security.RateLimitService rateLimiter = new com.filza.lock.security.RateLimitService(
+                new com.filza.lock.storage.RateLimitRepository(database),
+                initialSettings.maxFailedAttempts(),
+                initialSettings.lockoutSeconds()
+        );
         this.authService = new AuthService(
                 new MasterAuthRepository(database),
                 passwordHasher,
                 recoveryKeyService,
                 guard,
                 sessionManager,
-                activityLogService
+                activityLogService,
+                rateLimiter
         );
         this.lockService = new LockService(
                 new ProtectedItemRepository(database),
                 protectionProvider,
                 passwordHasher,
                 recoveryKeyService,
-                activityLogService
+                activityLogService,
+                rateLimiter
         );
         this.vaultService = new VaultService(
                 new VaultRepository(database),
                 paths,
                 recoveryKeyService,
                 activityLogService,
-                initialSettings.kdfIterations()
+                initialSettings.kdfIterations(),
+                rateLimiter
         );
         this.uninstallPrepService = new UninstallPrepService(
                 authService, lockService, vaultService, explorerService, activityLogService

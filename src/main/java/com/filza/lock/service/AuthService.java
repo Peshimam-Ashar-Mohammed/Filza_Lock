@@ -24,6 +24,7 @@ public final class AuthService {
     private final BruteForceGuard bruteForceGuard;
     private final SessionManager sessionManager;
     private final ActivityLogService activityLog;
+    private final com.filza.lock.security.RateLimitService rateLimiter;
 
     public AuthService(
             MasterAuthRepository repository,
@@ -33,12 +34,25 @@ public final class AuthService {
             SessionManager sessionManager,
             ActivityLogService activityLog
     ) {
+        this(repository, hasher, recoveryKeyService, bruteForceGuard, sessionManager, activityLog, null);
+    }
+
+    public AuthService(
+            MasterAuthRepository repository,
+            PasswordHasher hasher,
+            RecoveryKeyService recoveryKeyService,
+            BruteForceGuard bruteForceGuard,
+            SessionManager sessionManager,
+            ActivityLogService activityLog,
+            com.filza.lock.security.RateLimitService rateLimiter
+    ) {
         this.repository = repository;
         this.hasher = hasher;
         this.recoveryKeyService = recoveryKeyService;
         this.bruteForceGuard = bruteForceGuard;
         this.sessionManager = sessionManager;
         this.activityLog = activityLog;
+        this.rateLimiter = rateLimiter;
 
         repository.find().ifPresent(r ->
                 bruteForceGuard.loadState(r.failedAttempts(), r.lockedUntil()));
@@ -153,11 +167,21 @@ public final class AuthService {
 
     public AuthResult resetMasterPasswordWithRecoveryKey(String rawKey, char[] newPassword, char[] confirmation) {
         try {
+            if (rateLimiter != null && rateLimiter.isLockedOut(com.filza.lock.security.RateLimitService.SCOPE_MASTER_RECOVERY)) {
+                long rem = rateLimiter.remainingLockoutSeconds(com.filza.lock.security.RateLimitService.SCOPE_MASTER_RECOVERY);
+                return AuthResult.lockedOut(rem);
+            }
             var opt = repository.find();
             if (opt.isEmpty()) return AuthResult.fail("FilzaLock is not configured.");
             if (!recoveryKeyService.verifyRecoveryKey(rawKey, opt.get().recoveryKeyVerifier())) {
+                if (rateLimiter != null) {
+                    rateLimiter.recordFailure(com.filza.lock.security.RateLimitService.SCOPE_MASTER_RECOVERY);
+                }
                 activityLog.record(ActivityEventType.LOGIN_FAILED, "Master Recovery", "", "DENIED",
                         "Invalid recovery key submitted.");
+                if (rateLimiter != null && rateLimiter.isLockedOut(com.filza.lock.security.RateLimitService.SCOPE_MASTER_RECOVERY)) {
+                    return AuthResult.lockedOut(rateLimiter.remainingLockoutSeconds(com.filza.lock.security.RateLimitService.SCOPE_MASTER_RECOVERY));
+                }
                 return AuthResult.fail("Invalid recovery key.");
             }
             String err = PasswordPolicy.validate(newPassword, confirmation);
@@ -165,6 +189,10 @@ public final class AuthService {
 
             repository.updatePassword(hasher.hash(newPassword));
             bruteForceGuard.recordSuccess();
+            if (rateLimiter != null) {
+                rateLimiter.recordSuccess(com.filza.lock.security.RateLimitService.SCOPE_MASTER_RECOVERY);
+                rateLimiter.recordSuccess(com.filza.lock.security.RateLimitService.SCOPE_MASTER_LOGIN);
+            }
             sessionManager.markAuthenticated();
             activityLog.record(ActivityEventType.MASTER_RECOVERY_USED, "Master Password", "", "SUCCESS",
                     "Master password reset using valid recovery key.");

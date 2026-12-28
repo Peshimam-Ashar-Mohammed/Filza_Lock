@@ -123,7 +123,8 @@ public final class DatabaseManager implements AutoCloseable {
 
             List<Migration> migrations = List.of(
                     new Migration(1, "Initial FilzaLock schema", DatabaseManager::migrationV1),
-                    new Migration(2, "Add double-click launcher columns", DatabaseManager::migrationV2)
+                    new Migration(2, "Add double-click launcher columns", DatabaseManager::migrationV2),
+                    new Migration(3, "Add persistent scoped rate_limits table", DatabaseManager::migrationV3)
             );
 
             for (Migration m : migrations) {
@@ -239,6 +240,19 @@ public final class DatabaseManager implements AutoCloseable {
             st.execute("ALTER TABLE protected_items ADD COLUMN original_path TEXT");
             st.execute("ALTER TABLE protected_items ADD COLUMN launcher_path TEXT");
             st.execute("CREATE INDEX IF NOT EXISTS idx_items_original_path ON protected_items(original_path)");
+        }
+    }
+
+    private static void migrationV3(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            st.execute("""
+                    CREATE TABLE IF NOT EXISTS rate_limits (
+                        scope TEXT PRIMARY KEY,
+                        failed_attempts INTEGER NOT NULL DEFAULT 0,
+                        locked_until INTEGER,
+                        updated_at INTEGER NOT NULL
+                    )
+                    """);
         }
     }
 
