@@ -1,5 +1,7 @@
 # Building & Packaging FilzaLock
 
+> For end-user installation steps see [docs/guides/INSTALLATION.md](docs/guides/INSTALLATION.md). For safe removal see [docs/guides/UNINSTALL.md](docs/guides/UNINSTALL.md).
+
 ## Prerequisites
 
 - **OS:** Windows 10 or Windows 11 (64-bit, NTFS recommended for Standard Lock)

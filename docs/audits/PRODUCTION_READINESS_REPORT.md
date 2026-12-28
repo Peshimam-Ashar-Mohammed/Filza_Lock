@@ -20,13 +20,13 @@ This engineering pass addressed the real-world Windows CI failure in `WindowsAcl
   - Added structured `AclVerificationResult` diagnostics (no secrets) logged and surfaced on lock failure.
 
 ## 3. Changes Completed by Phase
-- **Phase A (Baseline & Threat Model):** Added [THREAT_MODEL.md](THREAT_MODEL.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), [PRODUCTION_READINESS_AUDIT.md](PRODUCTION_READINESS_AUDIT.md), [RECOVERY_GUIDE.md](RECOVERY_GUIDE.md).
+- **Phase A (Baseline & Threat Model):** Added [THREAT_MODEL.md](../security/THREAT_MODEL.md), [SECURITY_ARCHITECTURE.md](../security/SECURITY_ARCHITECTURE.md), [PRODUCTION_READINESS_AUDIT.md](PRODUCTION_READINESS_AUDIT.md), [RECOVERY_GUIDE.md](../guides/RECOVERY_GUIDE.md).
 - **Phase B (Windows ACL):** Hardened `FileProtectionProvider`, `WindowsAclService`, `LockService`, and `WindowsAclIntegrationTest` with native binary ACE validation.
 - **Phase C (Crypto & Vaults):** Removed ephemeral `RECENT_NONCES` cache, enforced `MAX_CHUNKS_PER_FILE`, added `fsync` durability (`FileChannel.force(true)`), overwrite guard, staged header mutation, validated `.bak` sync (fixing stale-backup bug), `import.journal.tmp` rollback, orphan detection/cleanup, and backup health check.
 - **Phase D (DB, Auth & Recovery):** Added SQLite v3 migration (`rate_limits`), `RateLimitRepository`, `RateLimitService` across all auth/recovery scopes, automatic pre-migration DB backups (`filzalock.db.pre-v<N>.bak`), `StandaloneRecoveryCli`, and `run-recovery.bat`.
 - **Phase E (Explorer & Filesystem):** Added `FilzaLockManaged=1` ownership checks before deleting any HKCU registry key and `\\?\` long-path handling.
 - **Phase F (UX & Trust):** Honest Standard Lock `WRITE_DAC` / same-user bypass disclosure, open-handle relock warnings, `View (PIN)` vs `Permanent Unlock` separation, 6-char min PIN/password, Master PIN/password exit authorization.
-- **Phase G (CI/CD):** Hardened [.github/workflows/ci.yml](.github/workflows/ci.yml) with SHA-pinned actions, `permissions: contents: read`, Ubuntu unit tests, Windows full build + NTFS integration tests, standalone recovery CLI smoke test, and SHA-256 checksum generation.
+- **Phase G (CI/CD):** Hardened [.github/workflows/ci.yml](../../.github/workflows/ci.yml) with SHA-pinned actions, `permissions: contents: read`, Ubuntu unit tests, Windows full build + NTFS integration tests, standalone recovery CLI smoke test, and SHA-256 checksum generation.
 
 ## 4. Test Results Actually Executed (`mvn -B package`)
 | Suite | Tests Run | Failures | Errors | Skipped |

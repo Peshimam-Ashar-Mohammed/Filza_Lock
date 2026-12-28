@@ -13,7 +13,7 @@
 - **UI/UX Upgrades**: Dashboard **Protection Status** card (never green when service unavailable), Onboarding informed startup consent + PIN-protected exit defaults, `Ctrl+Q` authorized exit shortcut, upgraded `SystemTrayService` with live service status & `Relock Viewing Items`, updated `AboutView` with accurate dependency versions.
 - **Packaging, Signing, SBOM & CI Scripts**: `packaging/build-installer.ps1`, `service-install.ps1`, `service-uninstall.ps1`, `sign-artifacts.ps1`, `generate-sbom.ps1`, and updated `.github/workflows/ci.yml` with pinned SHAs, service build/self-test, SBOM generation, and secret pattern check.
 - **Regression Suite**: `ProductionTransformationTest` covering single-instance IPC, label/launcher policies, live named-pipe service E2E + crash restart persistence, real NTFS hard links, TOCTOU swaps, DB migration v3→v4, vault rollback warning, and corruption detection.
-- **Documentation**: updated `SECURITY.md`, `THREAT_MODEL.md`, added `INSTALLATION.md`, `UNINSTALL.md`, `DISASTER_RECOVERY.md`, `CHANGELOG.md`, `RELEASE_CHECKLIST.md`.
+- **Documentation**: organized repository docs under `docs/` (`security/`, `guides/`, `release/`, `audits/`), added `docs/README.md`, `service/FilzaLockService/README.md`, and `packaging/README.md`, and updated `README.md`, `SECURITY.md`, `BUILD.md`, and `RELEASE_CHECKLIST.md`.
 
 ### Changed
 - `AppContext.APP_VERSION` bumped from `1.0.0` to `1.1.0`.

@@ -54,4 +54,4 @@
 
 - **Quick test launcher:** `run-filzalock.bat` (launches `target\dist\filzalock-1.0.0.jar` with console logs visible for testing; builds automatically if missing).
 - **Portable Windows app image (built):** `packaging\output\FilzaLock\FilzaLock.exe` (includes bundled Java 21 runtime).
-- **Windows `.exe` installer:** Ready to build after testing using `jpackage --type exe` with WiX Toolset v3.14 (installed at `C:\Program Files (x86)\WiX Toolset v3.14`; exact command in [BUILD.md](BUILD.md)). The installer build was deferred when the test launcher was requested so you can verify the app first before publishing.
+- **Windows `.exe` installer:** Ready to build after testing using `jpackage --type exe` with WiX Toolset v3.14 (installed at `C:\Program Files (x86)\WiX Toolset v3.14`; exact command in [BUILD.md](../../BUILD.md)). The installer build was deferred when the test launcher was requested so you can verify the app first before publishing.
