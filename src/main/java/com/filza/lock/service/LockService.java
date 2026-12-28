@@ -48,8 +48,13 @@ public final class LockService {
     private final RecoveryKeyService recoveryKeyService;
     private final ActivityLogService activityLog;
     private final com.filza.lock.security.RateLimitService rateLimiter;
+    private volatile com.filza.lock.ipc.ProtectionServiceClient serviceClient;
 
     private final Object operationLock = new Object();
+
+    public void setServiceClient(com.filza.lock.ipc.ProtectionServiceClient client) {
+        this.serviceClient = client;
+    }
 
     public LockService(
             ProtectedItemRepository repository,
@@ -133,6 +138,11 @@ public final class LockService {
                 return OperationResult.fail(
                         "Symbolic links, junctions, and reparse points cannot be protected with Standard Lock.");
             }
+            if (protectionProvider.hasMultipleHardLinks(path)) {
+                return OperationResult.fail(
+                        "Files with multiple NTFS hard links cannot be safely locked in place (another directory entry would still expose the file). Use Encrypted Vault instead.");
+            }
+            var initialIdentity = protectionProvider.inspectFileIdentity(path);
 
             synchronized (operationLock) {
                 if (repository.findByPathIgnoreCase(path.toString()).isPresent()) {
@@ -217,19 +227,31 @@ public final class LockService {
                         com.filza.lock.windows.WindowsShortcutService.setHiddenSystem(targetPath, true);
                     }
 
-                    // TOCTOU revalidation immediately before mutating ACLs
+                    // TOCTOU revalidation immediately before mutating ACLs (including object identity)
                     if (!Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)
-                            || protectionProvider.isReparsePointOrSymlink(targetPath)) {
-                        throw new WindowsProtectionException("Target changed or became a symlink/reparse point before ACL application.");
+                            || protectionProvider.isReparsePointOrSymlink(targetPath)
+                            || protectionProvider.hasMultipleHardLinks(targetPath)) {
+                        throw new WindowsProtectionException("Target changed or became a symlink/reparse point/hard link before ACL application.");
+                    }
+                    var postIdentity = protectionProvider.inspectFileIdentity(targetPath);
+                    if (initialIdentity.isPresent() && postIdentity.isPresent()
+                            && !initialIdentity.get().sameObjectAs(postIdentity.get())) {
+                        throw new WindowsProtectionException("Target filesystem identity changed during lock operation (TOCTOU detected).");
                     }
                     protectionProvider.applyRestrictiveAcl(targetPath, isDir, snapshot);
                     var verifyRes = protectionProvider.verifyLockedDetailed(targetPath, isDir, snapshot);
                     if (!verifyRes.locked()) {
                         throw new WindowsProtectionException("Lock verification failed (" + verifyRes.diagnostic() + ").");
                     }
+                    var finalIdentity = protectionProvider.inspectFileIdentity(targetPath);
+                    if (initialIdentity.isPresent() && finalIdentity.isPresent()
+                            && !initialIdentity.get().sameObjectAs(finalIdentity.get())) {
+                        throw new WindowsProtectionException("Target filesystem identity changed after ACL verification (TOCTOU detected).");
+                    }
 
                     ProtectedItem locked = pending.withStatus(LockStatus.LOCKED, null, Instant.now());
                     repository.update(locked);
+                    syncServiceState(locked);
                     activityLog.record(ActivityEventType.ITEM_PROTECTED, locked.name(), locked.displayPath(), "SUCCESS",
                             useLauncher
                                     ? "Standard Lock + Double-Click PIN Launcher applied on " + fsInfo.filesystemName() + "."
@@ -484,6 +506,7 @@ public final class LockService {
                     ProtectedItem unlocked = pending.withStatus(LockStatus.UNLOCKED, null, Instant.now())
                             .withSize(WindowsFilesystemUtil.safeCalculateSize(path, null), getLastModified(path));
                     repository.update(unlocked);
+                    syncServiceState(unlocked);
                     activityLog.record(ActivityEventType.ITEM_UNLOCKED, unlocked.name(), unlocked.path(), "SUCCESS",
                             "Original NTFS permissions restored.");
                     activityLog.record(ActivityEventType.RESTORATION_COMPLETED, unlocked.name(), unlocked.path(), "SUCCESS",
@@ -536,6 +559,7 @@ public final class LockService {
 
                 ProtectedItem locked = withFreshSnap.withStatus(LockStatus.LOCKED, null, Instant.now());
                 repository.update(locked);
+                syncServiceState(locked);
                 activityLog.record(ActivityEventType.ITEM_RELOCKED, locked.name(), locked.displayPath(), "SUCCESS",
                         "NTFS ACL reapplied. External apps with already-open handles may retain access until closed.");
                 return OperationResult.ok(
@@ -674,6 +698,7 @@ public final class LockService {
                 }
 
                 repository.deleteById(itemId);
+                removeServiceState(itemId);
                 activityLog.record(ActivityEventType.PROTECTION_REMOVED, item.name(), item.displayPath(), "SUCCESS",
                         "Original permissions and location restored. Data preserved.");
                 return OperationResult.ok("Protection removed from \"" + item.name() + "\". Original files preserved.", item);
@@ -793,6 +818,84 @@ public final class LockService {
             }
         }
         return notes;
+    }
+
+    /**
+     * Updates optional Discreet Presentation metadata (dashboard alias, neutral icon, optional
+     * reversible Hidden attribute). Original path and recovery metadata are never altered.
+     */
+    public OperationResult updateDiscreetPresentation(String itemId, String alias, String iconPath, boolean hiddenAttr) {
+        synchronized (operationLock) {
+            ProtectedItem item = repository.findById(itemId).orElse(null);
+            if (item == null) return OperationResult.fail("Protected item not found.");
+            String cleanAlias = null;
+            if (alias != null && !alias.isBlank()) {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < alias.length(); i++) {
+                    char c = alias.charAt(i);
+                    if (!Character.isISOControl(c)) sb.append(c);
+                }
+                cleanAlias = sb.toString().trim();
+                if (cleanAlias.length() > 64) {
+                    cleanAlias = cleanAlias.substring(0, 64).trim();
+                }
+                if (cleanAlias.isEmpty()) cleanAlias = null;
+            }
+            String cleanIcon = (iconPath != null && !iconPath.isBlank()) ? iconPath.trim() : null;
+            ProtectedItem updated = item.withDiscreetPresentation(cleanAlias, cleanIcon, hiddenAttr, Instant.now());
+            repository.update(updated);
+            if (WindowsFilesystemUtil.isWindows() && !item.hasDoubleClickLauncher()) {
+                Path target = Paths.get(item.path());
+                if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                    try {
+                        java.nio.file.attribute.DosFileAttributeView dos = Files.getFileAttributeView(
+                                target, java.nio.file.attribute.DosFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+                        if (dos != null) dos.setHidden(hiddenAttr);
+                    } catch (IOException ex) {
+                        log.warn("Could not toggle optional Hidden attribute on {}: {}", target, ex.getMessage());
+                    }
+                }
+            }
+            syncServiceState(updated);
+            activityLog.record(ActivityEventType.SETTINGS_UPDATED, updated.name(), updated.displayPath(), "SUCCESS",
+                    "Updated discreet presentation preferences.");
+            return OperationResult.ok("Discreet presentation updated.", updated);
+        }
+    }
+
+    public void syncAllItemsToService() {
+        var client = serviceClient;
+        if (client == null) return;
+        try {
+            for (ProtectedItem item : repository.findAll()) {
+                syncServiceState(item);
+            }
+        } catch (Exception e) {
+            log.debug("Bulk service sync skipped: {}", e.getMessage());
+        }
+    }
+
+    private void syncServiceState(ProtectedItem item) {
+        var client = serviceClient;
+        if (client == null || item == null) return;
+        try {
+            String label = item.hasDisplayAlias() ? item.displayAlias() : item.name();
+            client.syncItemState(new com.filza.lock.ipc.ServiceTransitionRecord(
+                    item.id(), label, item.protectionMode().name(), item.status().name(),
+                    item.lastStatusChangedAt().toEpochMilli()));
+        } catch (Exception e) {
+            log.debug("Service state sync skipped for {}: {}", item.id(), e.getMessage());
+        }
+    }
+
+    private void removeServiceState(String itemId) {
+        var client = serviceClient;
+        if (client == null || itemId == null) return;
+        try {
+            client.removeItemState(itemId);
+        } catch (Exception e) {
+            log.debug("Service state remove skipped for {}: {}", itemId, e.getMessage());
+        }
     }
 
     private static AclSnapshot toSnapshot(ProtectedItem item) {

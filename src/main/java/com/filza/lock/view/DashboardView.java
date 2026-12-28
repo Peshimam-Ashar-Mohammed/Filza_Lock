@@ -109,10 +109,73 @@ public final class DashboardView extends ScrollPane {
         stats.add(statCard(Icons.EYE, Icons.SUCCESS, String.valueOf(unlockedCount), "Viewing (Unlocked)"), 2, 0);
         stats.add(statCard(Icons.VAULT, Icons.LAVENDER, String.valueOf(vaults.size()), "Encrypted Vaults"), 3, 0);
 
+        // Dedicated Protection Status card (never shows green if service unavailable or verification failed)
+        var svcStatus = ctx.queryProtectionServiceStatus();
+        boolean dbHealthy = ctx.isDatabaseHealthy();
+        boolean startupEnabled = ctx.getExplorerService().isAvailable() && ctx.getExplorerService().isStartupEnabled();
+        String lastBackupText = vaults.stream()
+                .map(EncryptedVault::lastBackupAt)
+                .filter(java.util.Objects::nonNull)
+                .max(Instant::compareTo)
+                .map(FormatUtils::formatTimestamp)
+                .orElse("No backups yet");
+        boolean allSnapshotsPresent = items.stream()
+                .allMatch(i -> i.originalSddl() != null && !i.originalSddl().isBlank());
+        String recoveryReadyText = !dbHealthy ? "Check DB Integrity"
+                : (allSnapshotsPresent ? "Ready (Snapshots Saved)" : "Incomplete Snapshot");
+
+        VBox statusCard = new VBox(10);
+        statusCard.getStyleClass().add("surface-card");
+        HBox stHeader = new HBox(10);
+        stHeader.setAlignment(Pos.CENTER_LEFT);
+        Label stTitle = new Label("Protection Status");
+        stTitle.getStyleClass().add("section-title");
+        Region stSp = new Region();
+        HBox.setHgrow(stSp, Priority.ALWAYS);
+        Label overallBadge = new Label(svcStatus.isFullyHealthy() && dbHealthy && errorCount == 0
+                ? "● Service Active"
+                : (dbHealthy ? "▲ Standalone Mode" : "● Attention Required"));
+        overallBadge.getStyleClass().addAll("badge",
+                svcStatus.isFullyHealthy() && dbHealthy && errorCount == 0 ? "badge-unlocked"
+                        : (dbHealthy ? "badge-warning" : "badge-locked"));
+        stHeader.getChildren().addAll(stTitle, stSp, overallBadge);
+
+        GridPane statusGrid = new GridPane();
+        statusGrid.setHgap(18);
+        statusGrid.setVgap(8);
+        for (int i = 0; i < 4; i++) {
+            ColumnConstraints sc = new ColumnConstraints();
+            sc.setPercentWidth(25);
+            statusGrid.getColumnConstraints().add(sc);
+        }
+        statusGrid.add(statusCell("Protection Service", svcStatus.summaryLabel(),
+                svcStatus.isFullyHealthy() ? Icons.SUCCESS : Icons.WARNING), 0, 0);
+        statusGrid.add(statusCell("GUI Status", "Running · Tray Ready", Icons.SUCCESS), 1, 0);
+        statusGrid.add(statusCell("Windows Startup", startupEnabled ? "Enabled (Minimized)" : "Disabled",
+                startupEnabled ? Icons.SUCCESS : Icons.MUTED), 2, 0);
+        statusGrid.add(statusCell("Protected / Locked", items.size() + " / " + lockedCount, Icons.LAVENDER), 3, 0);
+        statusGrid.add(statusCell("Encrypted Vaults", vaults.size() + " configured", Icons.LAVENDER), 0, 1);
+        statusGrid.add(statusCell("Last Vault Backup", lastBackupText,
+                "No backups yet".equals(lastBackupText) ? Icons.WARNING : Icons.SUCCESS), 1, 1);
+        statusGrid.add(statusCell("Recovery Readiness", recoveryReadyText,
+                dbHealthy && allSnapshotsPresent ? Icons.SUCCESS : Icons.WARNING), 2, 1);
+        statusGrid.add(statusCell("Explorer Menu",
+                ctx.getExplorerService().isAvailable() && ctx.getExplorerService().isContextMenuRegistered()
+                        ? "Cascading: " + ctx.getExplorerService().getRegisteredMenuLabel()
+                        : "Not Registered",
+                ctx.getExplorerService().isAvailable() && ctx.getExplorerService().isContextMenuRegistered()
+                        ? Icons.SUCCESS : Icons.MUTED), 3, 1);
+        statusCard.getChildren().addAll(stHeader, statusGrid);
+
         // Security / Explorer integration banner
         HBox secBanner;
         boolean menuRegistered = ctx.getExplorerService().isAvailable() && ctx.getExplorerService().isContextMenuRegistered();
-        if (errorCount > 0) {
+        if (!dbHealthy) {
+            secBanner = Controls.infoBanner(
+                    "SQLite integrity check failed! Do not ignore this warning — run StandaloneRecoveryCli --dry-run and inspect backups.",
+                    "banner-warning", Icons.ALERT, Icons.DANGER
+            );
+        } else if (errorCount > 0) {
             secBanner = Controls.infoBanner(
                     errorCount + " item(s) need attention (missing path or ACL status error). Open My Locks to inspect.",
                     "banner-warning", Icons.ALERT, Icons.WARNING
@@ -122,9 +185,16 @@ public final class DashboardView extends ScrollPane {
                     failures24h + " failed authentication attempts recorded in the last 24 hours. Review Activity Logs.",
                     "banner-warning", Icons.ALERT, Icons.WARNING
             );
+        } else if (!svcStatus.isFullyHealthy()) {
+            secBanner = Controls.infoBanner(
+                    "Background protection service is unavailable (" + svcStatus.diagnostic() + "). "
+                            + "Existing NTFS locks remain in place when the GUI closes, but persistent service monitoring is inactive.",
+                    "banner-warning", Icons.ALERT, Icons.WARNING
+            );
         } else if (ctx.getExplorerService().isAvailable() && !menuRegistered) {
             secBanner = Controls.infoBanner(
-                    "Enable Windows Explorer right-click menu for 'View with FilzaLock (PIN)'.",
+                    "Enable clean cascading Windows Explorer menu ('"
+                            + ctx.getSettingsService().getSettings().explorerMenuLabel() + "').",
                     "banner-info", Icons.INFO, Icons.LAVENDER
             );
             Button enableBtn = new Button("Enable Menu");
@@ -134,12 +204,7 @@ public final class DashboardView extends ScrollPane {
             enableBtn.setOnAction(e -> {
                 try {
                     AppSettings s = ctx.getSettingsService().getSettings();
-                    ctx.getSettingsService().update(new AppSettings(
-                            s.startWithWindows(), s.minimizeToTray(), s.autoLockMinutes(),
-                            s.notificationsEnabled(), s.theme(), true,
-                            s.maxFailedAttempts(), s.lockoutSeconds(), s.kdfIterations(),
-                            s.defaultBackupDirectory(), s.requirePasswordToExit()
-                    ));
+                    ctx.getSettingsService().update(s.withExplorerIntegration(true, s.explorerMenuLabel()));
                     refresh();
                 } catch (Exception ex) {
                     Controls.showError(getScene().getWindow(), "Integration Failed", ex.getMessage());
@@ -151,8 +216,8 @@ public final class DashboardView extends ScrollPane {
                     ? "Auto-lock active (" + ctx.getSettingsService().getSettings().autoLockMinutes() + " min)."
                     : "Auto-lock disabled.";
             secBanner = Controls.infoBanner(
-                    "Security status nominal. Explorer menu: "
-                            + (menuRegistered ? "Enabled (Right-click → View with FilzaLock)" : "Unavailable")
+                    "Protection service healthy & verified. Explorer menu: "
+                            + (menuRegistered ? ctx.getExplorerService().getRegisteredMenuLabel() : "Unavailable")
                             + " · " + autoLockText,
                     "banner-success", Icons.SHIELD, Icons.SUCCESS
             );
@@ -197,12 +262,19 @@ public final class DashboardView extends ScrollPane {
                 row.setStyle("-fx-background-color: #171220; -fx-background-radius: 6; -fx-border-color: #2B1F38; -fx-border-radius: 6;");
 
                 boolean isDir = item.itemType() == ItemType.FOLDER;
+                AppSettings appSettings = ctx.getSettingsService().getSettings();
+                String itemLabel = item.effectiveDisplayName(
+                        appSettings.discreetPresentationEnabled(),
+                        appSettings.showOriginalNamesWhenUnlocked());
+                String subPath = (appSettings.discreetPresentationEnabled() && !appSettings.showOriginalNamesWhenUnlocked() && item.hasDisplayAlias())
+                        ? "Protected location hidden (toggle in Settings to reveal)"
+                        : FormatUtils.truncateMiddle(item.displayPath(), 40);
                 VBox meta = new VBox(2);
                 meta.setMinWidth(140);
-                Label nm = new Label(item.name());
+                Label nm = new Label(itemLabel);
                 nm.setStyle("-fx-text-fill: #F2EDF8; -fx-font-weight: bold; -fx-font-size: 13px;");
                 nm.setTextOverrun(javafx.scene.control.OverrunStyle.CENTER_ELLIPSIS);
-                Label pth = new Label(FormatUtils.truncateMiddle(item.displayPath(), 40));
+                Label pth = new Label(subPath);
                 pth.getStyleClass().add("mono");
                 pth.setStyle("-fx-text-fill: #8E8398; -fx-font-size: 11px;");
                 meta.getChildren().addAll(nm, pth);
@@ -336,7 +408,18 @@ public final class DashboardView extends ScrollPane {
             }
         }
 
-        content.getChildren().addAll(header, stats, secBanner, protectedCard, qaTitle, qaGrid, activityCard);
+        content.getChildren().addAll(header, stats, statusCard, secBanner, protectedCard, qaTitle, qaGrid, activityCard);
+    }
+
+    private VBox statusCell(String label, String value, String colorHex) {
+        VBox box = new VBox(2);
+        Label l = new Label(label);
+        l.setStyle("-fx-font-size: 10.5px; -fx-text-fill: #8E8398;");
+        Label v = new Label(value);
+        v.setWrapText(true);
+        v.setStyle("-fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: " + colorHex + ";");
+        box.getChildren().addAll(l, v);
+        return box;
     }
 
     private VBox statCard(String icon, String color, String value, String label) {

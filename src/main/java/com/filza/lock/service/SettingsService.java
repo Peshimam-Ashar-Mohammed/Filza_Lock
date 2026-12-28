@@ -42,15 +42,20 @@ public final class SettingsService {
             if (newSettings.startWithWindows() != previous.startWithWindows()) {
                 explorerService.setStartupEnabled(newSettings.startWithWindows());
             }
-            if (newSettings.explorerIntegrationEnabled() != previous.explorerIntegrationEnabled()) {
+            boolean menuChanged = newSettings.explorerIntegrationEnabled() != previous.explorerIntegrationEnabled();
+            boolean labelChanged = newSettings.explorerIntegrationEnabled()
+                    && !java.util.Objects.equals(newSettings.explorerMenuLabel(), previous.explorerMenuLabel());
+            if (menuChanged || labelChanged) {
                 if (newSettings.explorerIntegrationEnabled()) {
-                    explorerService.registerContextMenu();
+                    explorerService.registerContextMenu(newSettings.explorerMenuLabel());
                 } else {
                     explorerService.unregisterContextMenu();
                 }
                 activityLog.record(ActivityEventType.EXPLORER_INTEGRATION_CHANGED,
                         "Windows File Explorer", "", "SUCCESS",
-                        newSettings.explorerIntegrationEnabled() ? "Context menu registered." : "Context menu removed.");
+                        newSettings.explorerIntegrationEnabled()
+                                ? "Cascading context menu registered (" + newSettings.explorerMenuLabel() + ")."
+                                : "Context menu removed.");
             }
         }
         activityLog.record(ActivityEventType.SETTINGS_UPDATED, "Settings", "", "SUCCESS",

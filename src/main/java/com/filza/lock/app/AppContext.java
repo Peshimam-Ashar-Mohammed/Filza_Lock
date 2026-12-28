@@ -2,6 +2,9 @@ package com.filza.lock.app;
 
 import com.filza.lock.integration.ExplorerIntegrationService;
 import com.filza.lock.integration.WindowsExplorerIntegrationService;
+import com.filza.lock.ipc.NamedPipeProtectionServiceClient;
+import com.filza.lock.ipc.ProtectionServiceClient;
+import com.filza.lock.ipc.ServiceStatus;
 import com.filza.lock.model.AppSettings;
 import com.filza.lock.recovery.RecoveryKeyService;
 import com.filza.lock.security.BruteForceGuard;
@@ -36,7 +39,7 @@ import java.util.concurrent.Executors;
 public final class AppContext implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(AppContext.class);
 
-    public static final String APP_VERSION = "1.0.0";
+    public static final String APP_VERSION = "1.1.0";
 
     private final AppPaths paths;
     private final DatabaseManager database;
@@ -45,6 +48,7 @@ public final class AppContext implements AutoCloseable {
     private final RecoveryKeyService recoveryKeyService;
     private final FileProtectionProvider protectionProvider;
     private final ExplorerIntegrationService explorerService;
+    private final ProtectionServiceClient serviceClient;
     private final ActivityLogService activityLogService;
     private final SettingsService settingsService;
     private final AuthService authService;
@@ -66,6 +70,7 @@ public final class AppContext implements AutoCloseable {
         this.recoveryKeyService = new RecoveryKeyService(passwordHasher);
         this.protectionProvider = new WindowsAclService();
         this.explorerService = new WindowsExplorerIntegrationService();
+        this.serviceClient = new NamedPipeProtectionServiceClient();
         this.activityLogService = new ActivityLogService(new ActivityLogRepository(database));
         this.settingsService = new SettingsService(settingsRepo, sessionManager, explorerService, activityLogService);
 
@@ -93,6 +98,7 @@ public final class AppContext implements AutoCloseable {
                 activityLogService,
                 rateLimiter
         );
+        this.lockService.setServiceClient(this.serviceClient);
         this.vaultService = new VaultService(
                 new VaultRepository(database),
                 paths,
@@ -119,12 +125,17 @@ public final class AppContext implements AutoCloseable {
         if (!recoveryNotes.isEmpty()) {
             log.info("Crash recovery actions performed: {}", recoveryNotes);
         }
+        // Best-effort non-blocking sync of non-sensitive item statuses to background protection service
+        this.backgroundExecutor.submit(this.lockService::syncAllItemsToService);
     }
 
     public AppPaths getPaths() { return paths; }
     public SessionManager getSessionManager() { return sessionManager; }
     public FileProtectionProvider getProtectionProvider() { return protectionProvider; }
     public ExplorerIntegrationService getExplorerService() { return explorerService; }
+    public ProtectionServiceClient getProtectionServiceClient() { return serviceClient; }
+    public ServiceStatus queryProtectionServiceStatus() { return serviceClient.queryStatus(); }
+    public boolean isDatabaseHealthy() { return database.verifyIntegrity(); }
     public ActivityLogService getActivityLogService() { return activityLogService; }
     public SettingsService getSettingsService() { return settingsService; }
     public AuthService getAuthService() { return authService; }

@@ -4,6 +4,8 @@
 target/
 dist/
 packaging/output/
+service/*/bin/
+service/*/obj/
 *.class
 *.jar
 *.war
@@ -20,6 +22,9 @@ packaging/output/
 *.flmeta
 *.flmeta.bak
 *.flblob
+service-state.json
+service-state.json.bak
+*.dpapi
 vaults/
 backups/
 

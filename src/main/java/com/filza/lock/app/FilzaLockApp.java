@@ -33,6 +33,7 @@ public final class FilzaLockApp extends Application {
     private Stage primaryStage;
     private CliArgs cliArgs;
     private Stage activeExitStage;
+    private SingleInstanceManager singleInstance;
     private final java.util.concurrent.atomic.AtomicBoolean shuttingDown = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public static void launchApp(String[] args) {
@@ -44,7 +45,29 @@ public final class FilzaLockApp extends Application {
     public void start(Stage stage) {
         this.primaryStage = stage;
         this.cliArgs = CliArgs.parse(launchArgs);
-        this.ctx = new AppContext(AppPaths.defaultWindowsPaths());
+        AppPaths paths = AppPaths.defaultWindowsPaths();
+
+        // Single-instance check for main desktop GUI; Explorer actions forward to active GUI when running
+        this.singleInstance = new SingleInstanceManager(paths.getDataDir());
+        if (!cliArgs.isExplorerAction()) {
+            if (!singleInstance.tryAcquire(msg -> Platform.runLater(() -> handleActivationMessage(msg)))) {
+                singleInstance.notifyExistingInstance("SHOW");
+                log.info("Existing FilzaLock instance detected and notified; exiting duplicate launch.");
+                Platform.exit();
+                System.exit(0);
+                return;
+            }
+        } else {
+            // If primary GUI is already running, forward the Explorer action to it so no duplicate instance opens
+            if (singleInstance.notifyExistingInstance(
+                    SingleInstanceManager.encodeActionPayload(cliArgs.action(), cliArgs.targetPath()))) {
+                Platform.exit();
+                System.exit(0);
+                return;
+            }
+        }
+
+        this.ctx = new AppContext(paths);
 
         stage.setTitle("FilzaLock — Lock. Protect. Control.");
         loadWindowIcon(stage);
@@ -72,10 +95,25 @@ public final class FilzaLockApp extends Application {
                 () -> Platform.runLater(() -> {
                     stage.show();
                     stage.toFront();
+                    refreshTrayStatus();
                 }),
-                () -> Platform.runLater(() -> ctx.getAuthService().lockSession(false)),
+                () -> Platform.runLater(() -> {
+                    ctx.getAuthService().lockSession(false);
+                    refreshTrayStatus();
+                }),
+                () -> ctx.getBackgroundExecutor().submit(() -> {
+                    int count = ctx.getLockService().relockAllUnlocked();
+                    Platform.runLater(() -> {
+                        refreshTrayStatus();
+                        if (ctx.getSettingsService().getSettings().notificationsEnabled()) {
+                            ctx.getSystemTrayService().notifyUser("FilzaLock",
+                                    "Relocked " + count + " viewing item(s).", TrayIcon.MessageType.INFO);
+                        }
+                    });
+                }),
                 () -> Platform.runLater(this::requestAuthorizedExit)
         );
+        refreshTrayStatus();
 
         stage.setOnCloseRequest(event -> {
             boolean minToTray = ctx.getSettingsService().getSettings().minimizeToTray()
@@ -133,7 +171,7 @@ public final class FilzaLockApp extends Application {
     }
 
     private void showOnboarding() {
-        setRoot(new OnboardingView(ctx.getAuthService(), this::showWelcome, this::showMainShell));
+        setRoot(new OnboardingView(ctx, this::showWelcome, this::showMainShell));
     }
 
     private void showLogin(boolean recoveryMode) {
@@ -151,6 +189,11 @@ public final class FilzaLockApp extends Application {
             Scene scene = createStyledScene(root, 1140, 720);
             scene.addEventFilter(MouseEvent.ANY, e -> ctx.getSessionManager().recordActivity());
             scene.addEventFilter(KeyEvent.ANY, e -> ctx.getSessionManager().recordActivity());
+            scene.getAccelerators().put(
+                    new javafx.scene.input.KeyCodeCombination(
+                            javafx.scene.input.KeyCode.Q, javafx.scene.input.KeyCombination.CONTROL_DOWN),
+                    this::requestAuthorizedExit
+            );
             primaryStage.setScene(scene);
         } else {
             current.setRoot(root);
@@ -299,9 +342,74 @@ public final class FilzaLockApp extends Application {
         Platform.runLater(pw::focusInput);
     }
 
+    private void handleActivationMessage(String msg) {
+        if (msg == null || msg.isBlank()) return;
+        if ("SHOW".equals(msg)) {
+            primaryStage.show();
+            primaryStage.setIconified(false);
+            primaryStage.toFront();
+            refreshTrayStatus();
+            return;
+        }
+        if (msg.startsWith("ACTION:")) {
+            String[] parts = msg.split(":", 3);
+            if (parts.length == 3) {
+                try {
+                    String action = parts[1].trim().toLowerCase(java.util.Locale.ROOT);
+                    if (!java.util.Set.of("view", "lock", "unlock").contains(action)) {
+                        log.warn("Rejected disallowed forwarded Explorer action: {}", action);
+                        return;
+                    }
+                    String decodedPath = new String(
+                            java.util.Base64.getUrlDecoder().decode(parts[2]),
+                            java.nio.charset.StandardCharsets.UTF_8);
+                    if (decodedPath.isBlank() || decodedPath.indexOf('\0') >= 0) {
+                        log.warn("Rejected invalid forwarded Explorer path.");
+                        return;
+                    }
+                    Stage quickStage = new Stage();
+                    quickStage.setTitle("FilzaLock — Explorer Action");
+                    loadWindowIcon(quickStage);
+                    quickStage.setResizable(false);
+                    ExplorerAuthView ev = new ExplorerAuthView(
+                            ctx, action, java.nio.file.Paths.get(decodedPath), () -> {
+                                quickStage.close();
+                                refreshTrayStatus();
+                            });
+                    quickStage.setScene(createStyledScene(ev, 560, 440));
+                    quickStage.show();
+                    quickStage.toFront();
+                } catch (Exception ex) {
+                    log.warn("Invalid forwarded Explorer action payload: {}", ex.getMessage());
+                }
+            }
+        }
+    }
+
+    private void refreshTrayStatus() {
+        if (ctx == null || !ctx.getSystemTrayService().isSupported()) return;
+        ctx.getBackgroundExecutor().submit(() -> {
+            try {
+                var svc = ctx.queryProtectionServiceStatus();
+                var items = ctx.getLockService().getAllItems();
+                int locked = (int) items.stream()
+                        .filter(i -> i.status() == com.filza.lock.model.LockStatus.LOCKED).count();
+                boolean discreet = ctx.getSettingsService().getSettings().discreetPresentationEnabled();
+                Platform.runLater(() -> ctx.getSystemTrayService()
+                        .updateStatus(svc.summaryLabel(), items.size(), locked, discreet));
+            } catch (Exception ignored) {}
+        });
+    }
+
     private void shutdown() {
-        if (shuttingDown.compareAndSet(false, true) && ctx != null) {
-            ctx.close();
+        if (shuttingDown.compareAndSet(false, true)) {
+            // NOTE: GUI shutdown NEVER unlocks protected files or stops FilzaLockService.
+            if (singleInstance != null) {
+                singleInstance.close();
+            }
+            if (ctx != null) {
+                ctx.close();
+            }
         }
     }
 

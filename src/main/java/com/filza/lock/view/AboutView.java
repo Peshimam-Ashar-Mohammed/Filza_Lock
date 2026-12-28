@@ -61,10 +61,14 @@ public final class AboutView extends ScrollPane {
         envCard.getStyleClass().add("surface-card");
         Label et = new Label("Runtime & Integration Status");
         et.getStyleClass().add("section-title");
+        var svcStatus = ctx.queryProtectionServiceStatus();
+        boolean dbOk = ctx.isDatabaseHealthy();
         Label eb = new Label(
                 "Java Runtime: " + System.getProperty("java.version") + " (" + System.getProperty("os.arch") + ")\n"
                         + "OS: " + System.getProperty("os.name") + " " + System.getProperty("os.version") + "\n"
                         + "Data Directory: " + ctx.getPaths().getDataDir() + "\n"
+                        + "Protection Service: " + svcStatus.summaryLabel() + "\n"
+                        + "Database Integrity: " + (dbOk ? "OK (PRAGMA quick_check)" : "ATTENTION REQUIRED") + "\n"
                         + "Windows Integration: " + ctx.getExplorerService().getStatusSummary() + "\n"
                         + "System Tray: " + (ctx.getSystemTrayService().isSupported() ? "Supported" : "Unavailable")
         );
@@ -78,11 +82,11 @@ public final class AboutView extends ScrollPane {
         Label lt = new Label("Open-Source Components");
         lt.getStyleClass().add("section-title");
         Label lb = new Label(
-                "• OpenJFX / JavaFX 21 (GPLv2 + Classpath Exception)\n"
-                        + "• JNA & JNA-Platform 5.14 (Apache 2.0 / LGPL 2.1)\n"
-                        + "• SQLite JDBC by Xerial 3.46 (Apache 2.0)\n"
-                        + "• Jackson Databind 2.18 (Apache 2.0)\n"
-                        + "• SLF4J 2.0 (MIT) & Logback 1.5 (EPL / LGPL)"
+                "• OpenJFX / JavaFX 21.0.5 (GPLv2 + Classpath Exception)\n"
+                        + "• JNA & JNA-Platform 5.14.0 (Apache 2.0 / LGPL 2.1)\n"
+                        + "• SQLite JDBC by Xerial 3.55.0.0 (Apache 2.0)\n"
+                        + "• Jackson Databind 2.23.1 (Apache 2.0)\n"
+                        + "• SLF4J 2.0.19 (MIT) & Logback 1.6.10 (EPL / LGPL)"
         );
         lb.setStyle("-fx-font-size: 12.5px; -fx-text-fill: #A69BAD;");
         licCard.getChildren().addAll(lt, lb);

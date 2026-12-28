@@ -14,15 +14,29 @@ import java.awt.TrayIcon;
 import java.awt.image.BufferedImage;
 
 /**
- * Windows System Tray integration (minimize to tray, restore, quick lock session, notifications).
+ * Windows System Tray integration (minimize to tray, live service & protection status,
+ * restore dashboard, quick lock session, relock all viewing items, and PIN-protected exit).
+ *
+ * Clearly distinguishes:
+ * - Minimize (hide window, stay running)
+ * - Lock Session (clear vault keys & lock GUI session)
+ * - Exit GUI (authorized shutdown; leaves protected files and protection service intact)
  */
 public final class SystemTrayService implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(SystemTrayService.class);
 
     private TrayIcon trayIcon;
+    private MenuItem statusItem;
+    private MenuItem countItem;
+    private MenuItem openItem;
+    private MenuItem exitItem;
     private boolean supported;
 
     public void install(Runnable onOpen, Runnable onLockSession, Runnable onExit) {
+        install(onOpen, onLockSession, null, onExit);
+    }
+
+    public void install(Runnable onOpen, Runnable onLockSession, Runnable onRelockAll, Runnable onExit) {
         try {
             if (!SystemTray.isSupported()) {
                 supported = false;
@@ -32,7 +46,17 @@ public final class SystemTrayService implements AutoCloseable {
             BufferedImage img = createTrayImage();
             PopupMenu popup = new PopupMenu();
 
-            MenuItem openItem = new MenuItem("Open FilzaLock");
+            statusItem = new MenuItem("Service: Checking...");
+            statusItem.setEnabled(false);
+            popup.add(statusItem);
+
+            countItem = new MenuItem("Protected Items: 0");
+            countItem.setEnabled(false);
+            popup.add(countItem);
+
+            popup.addSeparator();
+
+            openItem = new MenuItem("Open FilzaLock Dashboard");
             openItem.addActionListener(e -> onOpen.run());
             popup.add(openItem);
 
@@ -40,9 +64,15 @@ public final class SystemTrayService implements AutoCloseable {
             lockItem.addActionListener(e -> onLockSession.run());
             popup.add(lockItem);
 
+            if (onRelockAll != null) {
+                MenuItem relockItem = new MenuItem("Relock Viewing Items");
+                relockItem.addActionListener(e -> onRelockAll.run());
+                popup.add(relockItem);
+            }
+
             popup.addSeparator();
 
-            MenuItem exitItem = new MenuItem("Exit FilzaLock");
+            exitItem = new MenuItem("Exit GUI (Protection Stays Active)");
             exitItem.addActionListener(e -> onExit.run());
             popup.add(exitItem);
 
@@ -55,6 +85,29 @@ public final class SystemTrayService implements AutoCloseable {
             log.warn("System tray unavailable: {}", e.getMessage());
             supported = false;
         }
+    }
+
+    public void updateStatus(String serviceSummary, int totalProtected, int lockedCount, boolean discreetMode) {
+        if (!supported || trayIcon == null) {
+            return;
+        }
+        try {
+            String safeSummary = serviceSummary != null ? serviceSummary : "Unknown";
+            if (statusItem != null) {
+                statusItem.setLabel("Service: " + safeSummary);
+            }
+            if (countItem != null) {
+                countItem.setLabel("Protected: " + totalProtected + " (" + lockedCount + " locked)");
+            }
+            if (openItem != null) {
+                openItem.setLabel(discreetMode ? "Open Privacy Manager" : "Open FilzaLock Dashboard");
+            }
+            if (exitItem != null) {
+                exitItem.setLabel("Exit GUI (Protection Stays Active)");
+            }
+            String appLabel = discreetMode ? "Privacy Manager" : "FilzaLock";
+            trayIcon.setToolTip(appLabel + " — " + safeSummary + " | " + lockedCount + " locked");
+        } catch (Exception ignored) {}
     }
 
     public boolean isSupported() {

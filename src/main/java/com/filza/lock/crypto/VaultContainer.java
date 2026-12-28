@@ -50,6 +50,7 @@ public final class VaultContainer {
         public String recoveryKeyVerifier;
         public String manifestNonce;
         public String encryptedManifest;
+        public long manifestVersion;
         public long createdAtEpochMs;
         public long updatedAtEpochMs;
     }
@@ -140,6 +141,7 @@ public final class VaultContainer {
             header.recoverySalt = Base64.getEncoder().encodeToString(recSalt);
             header.wrappedKeyByRecovery = CryptoUtils.wrapKey(recKey, mvk, aad("reckey", vaultId));
             header.recoveryKeyVerifier = recoveryKeyService.hashRecoveryKey(recoveryKey);
+            header.manifestVersion = 1L;
             header.createdAtEpochMs = Instant.now().toEpochMilli();
             header.updatedAtEpochMs = header.createdAtEpochMs;
 
@@ -167,7 +169,20 @@ public final class VaultContainer {
         IOException primaryFailure = null;
         if (Files.exists(meta)) {
             try {
-                return new HeaderLoadResult(parseAndValidateHeader(meta), false, null);
+                VaultHeader primary = parseAndValidateHeader(meta);
+                // Detect possible metadata rollback by comparing against synced backup version
+                if (Files.exists(backup)) {
+                    try {
+                        VaultHeader bak = parseAndValidateHeader(backup);
+                        if (primary.manifestVersion < bak.manifestVersion) {
+                            return new HeaderLoadResult(primary, false,
+                                    "Warning: primary vault metadata version (" + primary.manifestVersion
+                                            + ") is older than backup version (" + bak.manifestVersion
+                                            + "). Possible rollback or partial restore detected.");
+                        }
+                    } catch (Exception ignored) {}
+                }
+                return new HeaderLoadResult(primary, false, null);
             } catch (Exception e) {
                 primaryFailure = new IOException("Primary vault metadata damaged: " + e.getMessage(), e);
             }
@@ -198,7 +213,10 @@ public final class VaultContainer {
                 || header.manifestNonce == null || header.encryptedManifest == null
                 || !PasswordHasher.ALGORITHM.equals(header.kdfAlgorithm)
                 || header.kdfIterations < 10_000
-                || header.kdfIterations > 5_000_000) {
+                || header.kdfIterations > 5_000_000
+                || header.manifestVersion < 0
+                || header.createdAtEpochMs < 0
+                || header.updatedAtEpochMs < 0) {
             throw new VaultCryptoException("Vault header is missing required cryptographic fields or has invalid KDF parameters");
         }
         return header;
@@ -234,6 +252,7 @@ public final class VaultContainer {
 
     public static void saveManifest(UnlockedVault vault) throws IOException {
         VaultHeader staged = copyHeader(vault.getHeader());
+        staged.manifestVersion = Math.max(0L, staged.manifestVersion) + 1L;
         staged.updatedAtEpochMs = Instant.now().toEpochMilli();
         encryptManifestInto(staged, vault.getMasterVaultKey(), vault.getEntries());
         writeHeaderAtomically(vault.getVaultDir(), staged);
@@ -241,6 +260,7 @@ public final class VaultContainer {
         VaultHeader live = vault.getHeader();
         live.manifestNonce = staged.manifestNonce;
         live.encryptedManifest = staged.encryptedManifest;
+        live.manifestVersion = staged.manifestVersion;
         live.updatedAtEpochMs = staged.updatedAtEpochMs;
     }
 
@@ -252,6 +272,7 @@ public final class VaultContainer {
             staged.kdfIterations = kdfIterations;
             staged.passwordSalt = Base64.getEncoder().encodeToString(pwSalt);
             staged.wrappedKeyByPassword = CryptoUtils.wrapKey(pwKey, vault.getMasterVaultKey(), aad("pwkey", staged.vaultId));
+            staged.manifestVersion = Math.max(0L, staged.manifestVersion) + 1L;
             staged.updatedAtEpochMs = Instant.now().toEpochMilli();
             writeHeaderAtomically(vault.getVaultDir(), staged);
             // Only mutate live header AFTER durable atomic commit succeeds
@@ -259,6 +280,7 @@ public final class VaultContainer {
             live.kdfIterations = staged.kdfIterations;
             live.passwordSalt = staged.passwordSalt;
             live.wrappedKeyByPassword = staged.wrappedKeyByPassword;
+            live.manifestVersion = staged.manifestVersion;
             live.updatedAtEpochMs = staged.updatedAtEpochMs;
         } finally {
             SensitiveData.wipe(pwKey);
@@ -278,6 +300,7 @@ public final class VaultContainer {
             staged.recoverySalt = Base64.getEncoder().encodeToString(recSalt);
             staged.wrappedKeyByRecovery = CryptoUtils.wrapKey(recKey, vault.getMasterVaultKey(), aad("reckey", staged.vaultId));
             staged.recoveryKeyVerifier = recoveryKeyService.hashRecoveryKey(newRecoveryKey);
+            staged.manifestVersion = Math.max(0L, staged.manifestVersion) + 1L;
             staged.updatedAtEpochMs = Instant.now().toEpochMilli();
             writeHeaderAtomically(vault.getVaultDir(), staged);
             // Only mutate live header AFTER durable atomic commit succeeds
@@ -285,6 +308,7 @@ public final class VaultContainer {
             live.recoverySalt = staged.recoverySalt;
             live.wrappedKeyByRecovery = staged.wrappedKeyByRecovery;
             live.recoveryKeyVerifier = staged.recoveryKeyVerifier;
+            live.manifestVersion = staged.manifestVersion;
             live.updatedAtEpochMs = staged.updatedAtEpochMs;
         } finally {
             SensitiveData.wipe(recKey);
@@ -307,6 +331,7 @@ public final class VaultContainer {
         c.recoveryKeyVerifier = src.recoveryKeyVerifier;
         c.manifestNonce = src.manifestNonce;
         c.encryptedManifest = src.encryptedManifest;
+        c.manifestVersion = src.manifestVersion;
         c.createdAtEpochMs = src.createdAtEpochMs;
         c.updatedAtEpochMs = src.updatedAtEpochMs;
         return c;

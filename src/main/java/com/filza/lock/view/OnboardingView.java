@@ -1,5 +1,7 @@
 package com.filza.lock.view;
 
+import com.filza.lock.app.AppContext;
+import com.filza.lock.model.AppSettings;
 import com.filza.lock.security.PasswordPolicy;
 import com.filza.lock.security.SensitiveData;
 import com.filza.lock.service.AuthService;
@@ -31,6 +33,7 @@ import java.util.Arrays;
  * 3-step first-time setup wizard matching FilzaLock's onboarding requirements and mockup.
  */
 public final class OnboardingView extends BorderPane {
+    private final AppContext ctx;
     private final AuthService authService;
     private final Runnable onBackToWelcome;
     private final Runnable onComplete;
@@ -43,8 +46,9 @@ public final class OnboardingView extends BorderPane {
     private final VBox cardContent = new VBox(16);
     private final HBox stepperBox = new HBox(10);
 
-    public OnboardingView(AuthService authService, Runnable onBackToWelcome, Runnable onComplete) {
-        this.authService = authService;
+    public OnboardingView(AppContext ctx, Runnable onBackToWelcome, Runnable onComplete) {
+        this.ctx = ctx;
+        this.authService = ctx.getAuthService();
         this.onBackToWelcome = onBackToWelcome;
         this.onComplete = onComplete;
         this.generatedRecoveryKey = authService.generateNewRecoveryKey();
@@ -272,6 +276,19 @@ public final class OnboardingView extends BorderPane {
                 "banner-success", Icons.CHECK, Icons.SUCCESS
         );
 
+        VBox startupBox = new VBox(6);
+        startupBox.getStyleClass().add("surface-panel");
+        Label startupInfo = new Label(
+                "FilzaLock should start with Windows to maintain your protection state and remain available in the background.");
+        startupInfo.setWrapText(true);
+        startupInfo.setStyle("-fx-text-fill: #F2EDF8; -fx-font-size: 12px;");
+        CheckBox startWithWinCheck = new CheckBox("Start FilzaLock minimized to tray when Windows starts (recommended)");
+        startWithWinCheck.setSelected(ctx.getExplorerService().isAvailable());
+        startWithWinCheck.setDisable(!ctx.getExplorerService().isAvailable());
+        CheckBox pinExitCheck = new CheckBox("Require Master PIN/password to exit the GUI normally (recommended)");
+        pinExitCheck.setSelected(true);
+        startupBox.getChildren().addAll(startupInfo, startWithWinCheck, pinExitCheck);
+
         Label errLabel = new Label();
         errLabel.setStyle("-fx-text-fill: #E98B9C; -fx-font-size: 12px;");
         errLabel.setVisible(false);
@@ -295,9 +312,24 @@ public final class OnboardingView extends BorderPane {
             char[] pCopy = Arrays.copyOf(stagedPassword, stagedPassword.length);
             char[] cCopy = Arrays.copyOf(stagedConfirm, stagedConfirm.length);
             String rk = generatedRecoveryKey;
+            boolean enableStartup = startWithWinCheck.isSelected();
+            boolean enablePinExit = pinExitCheck.isSelected();
 
             new Thread(() -> {
                 AuthService.AuthResult result = authService.completeOnboarding(pCopy, cCopy, rk);
+                if (result.success()) {
+                    try {
+                        AppSettings cur = ctx.getSettingsService().getSettings();
+                        ctx.getSettingsService().update(new AppSettings(
+                                enableStartup, cur.minimizeToTray(), cur.autoLockMinutes(),
+                                cur.notificationsEnabled(), cur.theme(), cur.explorerIntegrationEnabled(),
+                                cur.maxFailedAttempts(), cur.lockoutSeconds(), cur.kdfIterations(),
+                                cur.defaultBackupDirectory(), enablePinExit, cur.explorerMenuLabel(),
+                                cur.discreetPresentationEnabled(), cur.showOriginalNamesWhenUnlocked(),
+                                true
+                        ));
+                    } catch (Exception ignored) {}
+                }
                 Platform.runLater(() -> {
                     if (result.success()) {
                         SensitiveData.wipe(stagedPassword);
@@ -316,7 +348,7 @@ public final class OnboardingView extends BorderPane {
         });
         footer.getChildren().addAll(backBtn, spacer, finishBtn);
 
-        cardContent.getChildren().addAll(titleBlock, summary, errLabel, footer);
+        cardContent.getChildren().addAll(titleBlock, summary, startupBox, errLabel, footer);
     }
 
     private void saveRecoveryKeyToFile() {

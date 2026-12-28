@@ -201,12 +201,16 @@ public final class MyLocksView extends BorderPane {
                     HBox h = new HBox(8);
                     h.setAlignment(Pos.CENTER_LEFT);
                     boolean isDir = item.itemType() == ItemType.FOLDER;
-                    Label l = new Label(item.name());
+                    var appSettings = ctx.getSettingsService().getSettings();
+                    String shown = item.effectiveDisplayName(
+                            appSettings.discreetPresentationEnabled(),
+                            appSettings.showOriginalNamesWhenUnlocked());
+                    Label l = new Label(shown);
                     l.setStyle("-fx-text-fill: #F2EDF8; -fx-font-weight: bold;");
                     l.setTextOverrun(OverrunStyle.CENTER_ELLIPSIS);
                     h.getChildren().addAll(Icons.fill(isDir ? Icons.FOLDER : Icons.FILE, 15,
                             isDir ? Icons.WARNING : Icons.LAVENDER), l);
-                    setTooltip(new Tooltip(item.path()));
+                    setTooltip(new Tooltip(appSettings.showOriginalNamesWhenUnlocked() ? item.path() : shown));
                     setGraphic(h);
                 }
             }
@@ -344,6 +348,9 @@ public final class MyLocksView extends BorderPane {
         MenuItem details = new MenuItem("View Details & ACL Info");
         details.setOnAction(e -> showDetailsDialog(item));
 
+        MenuItem editAlias = new MenuItem("Edit Display Alias (Discreet)...");
+        editAlias.setOnAction(e -> showEditAliasDialog(item));
+
         MenuItem changePw = new MenuItem("Change PIN / Password");
         changePw.setOnAction(e -> showChangePasswordDialog(item));
 
@@ -371,7 +378,7 @@ public final class MyLocksView extends BorderPane {
             }
         });
 
-        menu.getItems().addAll(viewItem, toggle, enableLauncher, details, changePw, recover, new SeparatorMenuItem(), permUnlock, removeList);
+        menu.getItems().addAll(viewItem, toggle, enableLauncher, details, editAlias, changePw, recover, new SeparatorMenuItem(), permUnlock, removeList);
         menu.show(anchor, javafx.geometry.Side.BOTTOM, 0, 4);
     }
 
@@ -684,6 +691,45 @@ public final class MyLocksView extends BorderPane {
         d.setScene(styledScene(box, 470, 290));
         d.show();
         Platform.runLater(pw::focusInput);
+    }
+
+    private void showEditAliasDialog(ProtectedItem item) {
+        Stage d = modalStage("Discreet Presentation — " + item.name(), 460, 290);
+        VBox box = new VBox(12);
+        box.getStyleClass().add("app-root");
+        box.setPadding(new Insets(24));
+
+        Label title = new Label("Edit Display Alias");
+        title.setStyle("-fx-font-size: 16px; -fx-font-weight: bold; -fx-text-fill: #F2EDF8;");
+        Label desc = new Label("Set a neutral dashboard alias (e.g., \"Personal Archive\"). The real filesystem path and recovery record remain intact.");
+        desc.setWrapText(true);
+        desc.setStyle("-fx-text-fill: #A69BAD; -fx-font-size: 12px;");
+
+        TextField aliasField = new TextField(item.displayAlias() != null ? item.displayAlias() : "");
+        aliasField.setPromptText("Leave blank to show original name");
+
+        javafx.scene.control.CheckBox hiddenCheck = new javafx.scene.control.CheckBox(
+                "Mark item Hidden attribute (optional, reversible; NOT a security boundary)");
+        hiddenCheck.setSelected(item.discreetHiddenAttr());
+        hiddenCheck.setDisable(item.hasDoubleClickLauncher());
+
+        HBox btns = new HBox(10);
+        btns.setAlignment(Pos.CENTER_RIGHT);
+        Button cancel = new Button("Cancel");
+        cancel.getStyleClass().add("btn-secondary");
+        cancel.setOnAction(e -> d.close());
+        Button save = new Button("Save Alias");
+        save.getStyleClass().add("btn-primary");
+        save.setOnAction(e -> {
+            ctx.getLockService().updateDiscreetPresentation(
+                    item.id(), aliasField.getText(), item.discreetIconPath(), hiddenCheck.isSelected());
+            d.close();
+            refresh();
+        });
+        btns.getChildren().addAll(cancel, save);
+        box.getChildren().addAll(title, desc, aliasField, hiddenCheck, btns);
+        d.setScene(styledScene(box, 460, 290));
+        d.show();
     }
 
     private void showChangePasswordDialog(ProtectedItem item) {

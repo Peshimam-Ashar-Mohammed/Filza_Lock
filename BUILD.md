@@ -75,6 +75,29 @@ jpackage `
 
 Notice `--win-per-user-install`: FilzaLock does **not** require administrator privileges for installation, core usage, or per-user File Explorer context-menu registration (`HKCU\Software\Classes`).
 
+## Production Build Script (GUI-Only + Service + Checksums)
+
+```powershell
+# Self-contained GUI-only app image + FilzaLockService publish
+.\packaging\build-installer.ps1 -PackageType app-image
+
+# Windows .exe installer (requires WiX Toolset 3.11+)
+.\packaging\build-installer.ps1 -PackageType exe
+
+# Generate CycloneDX SBOM
+.\packaging\generate-sbom.ps1 -LibsDir target\dist\libs -OutputFile target\dist\sbom-cyclonedx.json
+
+# Authenticode signing (requires env vars: FLZ_SIGN_CERT_PATH or FLZ_SIGN_THUMBPRINT)
+.\packaging\sign-artifacts.ps1 -Files packaging\output\FilzaLock-1.1.0.exe
+```
+
+## Build & Run `FilzaLockService` (.NET 10)
+
+```powershell
+dotnet build service\FilzaLockService\FilzaLockService.csproj -c Release
+.\service\FilzaLockService\bin\Release\net10.0-windows\FilzaLockService.exe --self-test
+```
+
 ## Local Application Data
 
 By default, FilzaLock stores its SQLite database, logs, default encrypted vaults, and backups under:

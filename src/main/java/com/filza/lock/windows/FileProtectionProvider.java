@@ -29,6 +29,14 @@ public interface FileProtectionProvider {
 
     boolean isReparsePointOrSymlink(Path path);
 
+    default boolean hasMultipleHardLinks(Path path) {
+        return false;
+    }
+
+    default java.util.Optional<WindowsFileIdentityUtil.FileIdentity> inspectFileIdentity(Path path) {
+        return java.util.Optional.empty();
+    }
+
     AclSnapshot captureSnapshot(Path path);
 
     void applyRestrictiveAcl(Path path, boolean isDirectory, AclSnapshot snapshot);

@@ -203,6 +203,19 @@ public final class WindowsAclService implements FileProtectionProvider {
         return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
     }
 
+    @Override
+    public boolean hasMultipleHardLinks(Path path) {
+        if (path == null || !isSupportedPlatform()) return false;
+        return WindowsFileIdentityUtil.inspect(path)
+                .map(WindowsFileIdentityUtil.FileIdentity::hasMultipleHardLinks)
+                .orElse(false);
+    }
+
+    @Override
+    public java.util.Optional<WindowsFileIdentityUtil.FileIdentity> inspectFileIdentity(Path path) {
+        return WindowsFileIdentityUtil.inspect(path);
+    }
+
     /**
      * Resolves the authoritative SID of the current running Windows process token.
      */
@@ -333,6 +346,9 @@ public final class WindowsAclService implements FileProtectionProvider {
             throw new WindowsProtectionException("No valid ACL snapshot available for restoration.");
         }
         Path norm = path.toAbsolutePath().normalize();
+        if (isReparsePointOrSymlink(norm)) {
+            throw new WindowsProtectionException("Refusing to restore NTFS ACL onto a symlink or reparse point: " + norm);
+        }
         applyDaclFromSddl(norm, snapshot.sddl(), snapshot.inheritanceProtected());
         log.info("Restored original NTFS ACL for {}", norm);
     }

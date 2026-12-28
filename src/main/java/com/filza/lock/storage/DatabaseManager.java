@@ -124,7 +124,8 @@ public final class DatabaseManager implements AutoCloseable {
             List<Migration> migrations = List.of(
                     new Migration(1, "Initial FilzaLock schema", DatabaseManager::migrationV1),
                     new Migration(2, "Add double-click launcher columns", DatabaseManager::migrationV2),
-                    new Migration(3, "Add persistent scoped rate_limits table", DatabaseManager::migrationV3)
+                    new Migration(3, "Add persistent scoped rate_limits table", DatabaseManager::migrationV3),
+                    new Migration(4, "Add discreet presentation metadata columns", DatabaseManager::migrationV4)
             );
 
             for (Migration m : migrations) {
@@ -155,12 +156,52 @@ public final class DatabaseManager implements AutoCloseable {
             var backupDir = paths.getBackupsDir();
             Files.createDirectories(backupDir);
             var backupFile = backupDir.resolve("filzalock.db.pre-v" + targetVersion + ".bak");
-            if (!Files.exists(backupFile)) {
-                Files.copy(dbFile, backupFile);
-                log.info("Created pre-migration database backup at {}", backupFile);
+            if (Files.exists(backupFile)) {
+                return;
+            }
+            // Flush WAL pages to main database file before copying backup
+            try (Connection c = DriverManager.getConnection(jdbcUrl);
+                 Statement st = c.createStatement()) {
+                st.execute("PRAGMA wal_checkpoint(PASSIVE)");
+            } catch (SQLException walEx) {
+                log.debug("WAL checkpoint skipped before migration backup: {}", walEx.getMessage());
+            }
+            var tmpBackup = backupDir.resolve("filzalock.db.pre-v" + targetVersion + ".tmp");
+            try {
+                Files.copy(dbFile, tmpBackup, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                if (!verifySqliteFile(tmpBackup)) {
+                    log.warn("Pre-migration backup failed PRAGMA integrity_check before v{}", targetVersion);
+                    Files.deleteIfExists(tmpBackup);
+                    return;
+                }
+                Files.move(tmpBackup, backupFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                log.info("Created and verified pre-migration database backup at {}", backupFile);
+            } finally {
+                Files.deleteIfExists(tmpBackup);
             }
         } catch (IOException e) {
             log.warn("Could not create pre-migration DB backup before v{}: {}", targetVersion, e.getMessage());
+        }
+    }
+
+    /**
+     * Runs SQLite PRAGMA integrity_check on the active database.
+     */
+    public boolean verifyIntegrity() {
+        return verifySqliteFile(paths.getDatabasePath());
+    }
+
+    public static boolean verifySqliteFile(java.nio.file.Path dbFile) {
+        if (dbFile == null || !Files.exists(dbFile)) {
+            return false;
+        }
+        try (Connection c = DriverManager.getConnection("jdbc:sqlite:" + dbFile.toAbsolutePath());
+             Statement st = c.createStatement();
+             ResultSet rs = st.executeQuery("PRAGMA quick_check")) {
+            return rs.next() && "ok".equalsIgnoreCase(rs.getString(1));
+        } catch (SQLException e) {
+            log.warn("SQLite integrity check failed for {}: {}", dbFile, e.getMessage());
+            return false;
         }
     }
 
@@ -273,6 +314,14 @@ public final class DatabaseManager implements AutoCloseable {
                         updated_at INTEGER NOT NULL
                     )
                     """);
+        }
+    }
+
+    private static void migrationV4(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            st.execute("ALTER TABLE protected_items ADD COLUMN display_alias TEXT");
+            st.execute("ALTER TABLE protected_items ADD COLUMN discreet_icon_path TEXT");
+            st.execute("ALTER TABLE protected_items ADD COLUMN discreet_hidden_attr INTEGER NOT NULL DEFAULT 0");
         }
     }
 

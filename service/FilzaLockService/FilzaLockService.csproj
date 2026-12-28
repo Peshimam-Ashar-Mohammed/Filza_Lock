@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>FilzaLockService</AssemblyName>
+    <RootNamespace>FilzaLock.Service</RootNamespace>
+    <Version>1.1.0</Version>
+    <Company>FilzaLock</Company>
+    <Product>FilzaLock Protection Service</Product>
+    <Description>Persistent Windows background protection state service for FilzaLock</Description>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <PublishSingleFile>false</PublishSingleFile>
+  </PropertyGroup>
+</Project>

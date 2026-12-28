@@ -5,13 +5,13 @@ permissions:
 
 on:
   push:
-    branches: [ main, "audit/**" ]
+    branches: [ main, "audit/**", "feat/**" ]
   pull_request:
     branches: [ main ]
 
 jobs:
   linux-unit-tests:
-    name: Platform-Independent Unit Tests (Ubuntu)
+    name: Platform-Independent Unit & Security Tests (Ubuntu)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -25,10 +25,34 @@ jobs:
           cache: maven
 
       - name: Run platform-independent unit & security regression tests
-        run: mvn -B test -Dtest=SecurityAndRecoveryTest,EncryptedVaultTest,DatabaseAndServiceTest,AuditRemediationTest
+        run: mvn -B test -Dtest=SecurityAndRecoveryTest,EncryptedVaultTest,DatabaseAndServiceTest,AuditRemediationTest,ProductionTransformationTest
+
+  windows-service-build:
+    name: Windows Protection Service Build & Self-Test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up .NET 10 SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build FilzaLockService (Release)
+        run: dotnet build service/FilzaLockService/FilzaLockService.csproj -c Release
+
+      - name: Run FilzaLockService self-test
+        run: service\FilzaLockService\bin\Release\net10.0-windows\FilzaLockService.exe --self-test
+
+      - name: Upload FilzaLockService binary (unsigned)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: filzalock-service-unsigned
+          path: service/FilzaLockService/bin/Release/net10.0-windows/
 
   windows-full-build:
-    name: Full Build, Windows NTFS Tests & Release Checks
+    name: Full Build, Windows NTFS Tests, SBOM & Checksums
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -50,11 +74,23 @@ jobs:
           java -cp "target\dist\filzalock-1.0.0.jar;target\dist\libs\*" com.filza.lock.recovery.StandaloneRecoveryCli --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Generate CycloneDX SBOM
+        shell: pwsh
+        run: |
+          .\packaging\generate-sbom.ps1 -LibsDir "target\dist\libs" -OutputFile "target\dist\sbom-cyclonedx.json" -AppVersion "1.1.0"
+
       - name: Generate SHA-256 checksums for packaged artifacts
         shell: pwsh
         run: |
           Get-FileHash "target\dist\filzalock-1.0.0.jar" -Algorithm SHA256 | Format-List | Out-File -FilePath "target\dist\SHA256SUMS.txt" -Encoding utf8
           Get-Content "target\dist\SHA256SUMS.txt"
+
+      - name: Verify production Explorer command policy (no batch/console launchers)
+        shell: pwsh
+        run: |
+          $hits = Select-String -Path "packaging\build-installer.ps1" -Pattern '^\s*(?!#).*--win-console'
+          if ($hits) { throw "ERROR: --win-console must never be enabled in production installer!" }
+          Write-Host "GUI-only installer policy verified."
 
       - name: Upload test reports on failure
         if: failure()
@@ -63,7 +99,7 @@ jobs:
           name: windows-surefire-reports
           path: target/surefire-reports/
 
-      - name: Upload packaged FilzaLock distribution & checksums (unsigned build)
+      - name: Upload packaged FilzaLock distribution, SBOM & checksums (unsigned build)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: filzalock-windows-dist-unsigned
@@ -84,3 +120,18 @@ jobs:
           scan-args: |-
             --lockfile=pom.xml
             --format=table
+
+  secret-scan:
+    name: Basic Secret Pattern Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Scan tracked source and scripts for hardcoded private keys or tokens
+        run: |
+          if git grep -nE "BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{36}|AKIA[0-9A-Z]{16}" -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Potential hardcoded secret detected!"
+            exit 1
+          fi
+          echo "No hardcoded private keys or cloud tokens found."

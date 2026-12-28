@@ -29,8 +29,8 @@ public final class ProtectedItemRepository {
                         password_verifier, recovery_key_verifier, has_recovery_key,
                         original_sddl, owner_sid, inheritance_protected, user_sid, filesystem,
                         last_error, created_at, last_modified_at, last_status_changed_at,
-                        original_path, launcher_path
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        original_path, launcher_path, display_alias, discreet_icon_path, discreet_hidden_attr
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """)) {
                 bind(ps, item);
                 ps.executeUpdate();
@@ -46,7 +46,7 @@ public final class ProtectedItemRepository {
                         password_verifier = ?, recovery_key_verifier = ?, has_recovery_key = ?,
                         original_sddl = ?, owner_sid = ?, inheritance_protected = ?, user_sid = ?, filesystem = ?,
                         last_error = ?, created_at = ?, last_modified_at = ?, last_status_changed_at = ?,
-                        original_path = ?, launcher_path = ?
+                        original_path = ?, launcher_path = ?, display_alias = ?, discreet_icon_path = ?, discreet_hidden_attr = ?
                     WHERE id = ?
                     """)) {
                 ps.setString(1, item.name());
@@ -69,7 +69,10 @@ public final class ProtectedItemRepository {
                 ps.setLong(18, item.lastStatusChangedAt().toEpochMilli());
                 setNullableString(ps, 19, item.originalPath());
                 setNullableString(ps, 20, item.launcherPath());
-                ps.setString(21, item.id());
+                setNullableString(ps, 21, item.displayAlias());
+                setNullableString(ps, 22, item.discreetIconPath());
+                ps.setInt(23, item.discreetHiddenAttr() ? 1 : 0);
+                ps.setString(24, item.id());
                 ps.executeUpdate();
             }
         });
@@ -162,6 +165,9 @@ public final class ProtectedItemRepository {
         ps.setLong(19, item.lastStatusChangedAt().toEpochMilli());
         setNullableString(ps, 20, item.originalPath());
         setNullableString(ps, 21, item.launcherPath());
+        setNullableString(ps, 22, item.displayAlias());
+        setNullableString(ps, 23, item.discreetIconPath());
+        ps.setInt(24, item.discreetHiddenAttr() ? 1 : 0);
     }
 
     private static ProtectedItem map(ResultSet rs) throws SQLException {
@@ -186,7 +192,10 @@ public final class ProtectedItemRepository {
                 Instant.ofEpochMilli(rs.getLong("last_modified_at")),
                 Instant.ofEpochMilli(rs.getLong("last_status_changed_at")),
                 rs.getString("original_path"),
-                rs.getString("launcher_path")
+                rs.getString("launcher_path"),
+                rs.getString("display_alias"),
+                rs.getString("discreet_icon_path"),
+                rs.getInt("discreet_hidden_attr") == 1
         );
     }
 

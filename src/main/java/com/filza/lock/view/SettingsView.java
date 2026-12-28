@@ -137,7 +137,11 @@ public final class SettingsView extends BorderPane {
                     s.lockoutSeconds(),
                     s.kdfIterations(),
                     s.defaultBackupDirectory(),
-                    s.requirePasswordToExit()
+                    s.requirePasswordToExit(),
+                    s.explorerMenuLabel(),
+                    s.discreetPresentationEnabled(),
+                    s.showOriginalNamesWhenUnlocked(),
+                    startupToggle.isSelected() || s.startupConsentGiven()
             );
             try {
                 ctx.getSettingsService().update(updated);
@@ -227,7 +231,9 @@ public final class SettingsView extends BorderPane {
                     curSettings.startWithWindows(), curSettings.minimizeToTray(), curSettings.autoLockMinutes(),
                     curSettings.notificationsEnabled(), curSettings.theme(), curSettings.explorerIntegrationEnabled(),
                     curSettings.maxFailedAttempts(), curSettings.lockoutSeconds(), curSettings.kdfIterations(),
-                    curSettings.defaultBackupDirectory(), n
+                    curSettings.defaultBackupDirectory(), n, curSettings.explorerMenuLabel(),
+                    curSettings.discreetPresentationEnabled(), curSettings.showOriginalNamesWhenUnlocked(),
+                    curSettings.startupConsentGiven()
             ));
         });
         Label exitNote = new Label("Note: Prevents casual quitting from the tray or window close button. Task Manager can still terminate any standard Windows user-mode process.");
@@ -286,7 +292,9 @@ public final class SettingsView extends BorderPane {
                 AppSettings u = new AppSettings(s.startWithWindows(), s.minimizeToTray(), s.autoLockMinutes(),
                         s.notificationsEnabled(), s.theme(), s.explorerIntegrationEnabled(),
                         s.maxFailedAttempts(), s.lockoutSeconds(), s.kdfIterations(), f.getAbsolutePath(),
-                        s.requirePasswordToExit());
+                        s.requirePasswordToExit(), s.explorerMenuLabel(),
+                        s.discreetPresentationEnabled(), s.showOriginalNamesWhenUnlocked(),
+                        s.startupConsentGiven());
                 ctx.getSettingsService().update(u);
                 backupLbl.setText("Current: " + f.getAbsolutePath());
             }
@@ -299,27 +307,52 @@ public final class SettingsView extends BorderPane {
     private void buildIntegrationTab() {
         VBox card = new VBox(16);
         card.getStyleClass().add("surface-card");
+        AppSettings initial = ctx.getSettingsService().getSettings();
         boolean supported = ctx.getExplorerService().isAvailable();
         boolean registered = supported && ctx.getExplorerService().isContextMenuRegistered();
 
         Controls.ToggleSwitch menuToggle = new Controls.ToggleSwitch(registered);
         menuToggle.setDisable(!supported);
+
+        ComboBox<String> labelBox = new ComboBox<>();
+        labelBox.getItems().addAll(com.filza.lock.integration.ExplorerIntegrationService.RECOMMENDED_NEUTRAL_LABELS);
+        labelBox.setEditable(true);
+        labelBox.setValue(initial.explorerMenuLabel());
+        labelBox.setDisable(!supported);
+
         Label statusLbl = new Label(ctx.getExplorerService().getStatusSummary());
         statusLbl.getStyleClass().add("mono");
         statusLbl.setStyle("-fx-text-fill: #C9A8F5; -fx-font-size: 12px;");
 
-        menuToggle.selectedProperty().addListener((obs, o, n) -> {
+        Button applyMenuBtn = new Button("Apply Explorer Menu");
+        applyMenuBtn.getStyleClass().add("btn-primary");
+        applyMenuBtn.setDisable(!supported);
+        applyMenuBtn.setOnAction(e -> {
             try {
                 AppSettings s = ctx.getSettingsService().getSettings();
-                AppSettings updated = new AppSettings(s.startWithWindows(), s.minimizeToTray(),
-                        s.autoLockMinutes(), s.notificationsEnabled(), s.theme(), n,
-                        s.maxFailedAttempts(), s.lockoutSeconds(), s.kdfIterations(), s.defaultBackupDirectory(),
-                        s.requirePasswordToExit());
-                ctx.getSettingsService().update(updated);
+                String safeLabel = com.filza.lock.integration.WindowsExplorerIntegrationService
+                        .sanitizeMenuLabel(labelBox.getEditor().getText());
+                labelBox.setValue(safeLabel);
+                ctx.getSettingsService().update(s.withExplorerIntegration(menuToggle.isSelected(), safeLabel));
                 statusLbl.setText(ctx.getExplorerService().getStatusSummary());
+                Controls.showInfo(getScene().getWindow(), "Updated", "Explorer Menu Updated",
+                        menuToggle.isSelected()
+                                ? "Registered clean cascading menu '" + safeLabel + "' under HKCU."
+                                : "Removed FilzaLock Explorer context-menu entries.");
             } catch (Exception ex) {
                 Controls.showError(getScene().getWindow(), "Integration Error", ex.getMessage());
             }
+        });
+
+        Controls.ToggleSwitch discreetToggle = new Controls.ToggleSwitch(initial.discreetPresentationEnabled());
+        Controls.ToggleSwitch showOrigToggle = new Controls.ToggleSwitch(initial.showOriginalNamesWhenUnlocked());
+        discreetToggle.selectedProperty().addListener((obs, o, n) -> {
+            AppSettings s = ctx.getSettingsService().getSettings();
+            ctx.getSettingsService().update(s.withDiscreetPresentation(n, showOrigToggle.isSelected(), s.explorerMenuLabel()));
+        });
+        showOrigToggle.selectedProperty().addListener((obs, o, n) -> {
+            AppSettings s = ctx.getSettingsService().getSettings();
+            ctx.getSettingsService().update(s.withDiscreetPresentation(discreetToggle.isSelected(), n, s.explorerMenuLabel()));
         });
 
         Label cmdLbl = new Label("Registered Command: " + ctx.getExplorerService().getLaunchCommandDescription());
@@ -328,17 +361,29 @@ public final class SettingsView extends BorderPane {
         cmdLbl.setStyle("-fx-text-fill: #A69BAD; -fx-font-size: 11px;");
 
         card.getChildren().addAll(
-                settingRow("Windows Explorer Context Menu",
-                        "Adds 'View with FilzaLock (PIN)', 'Lock with FilzaLock', 'Unlock with FilzaLock', and 'Open FilzaLock' under HKCU (no admin required).",
+                settingRow("Cascading Explorer Context Menu",
+                        "Registers a single clean submenu (Open securely / Protect / Restore access / Manage protection) under HKCU (no admin required).",
                         menuToggle),
+                new Separator(),
+                settingRow("Parent Menu Label",
+                        "Neutral user-controlled label (e.g., Privacy, Secure Access, Protected Items). System impersonation labels are rejected.",
+                        labelBox),
+                new HBox(applyMenuBtn) {{ setAlignment(Pos.CENTER_RIGHT); }},
+                new Separator(),
+                settingRow("Discreet Presentation",
+                        "Display user-defined aliases (e.g., 'Personal Archive') in the dashboard instead of raw file names.",
+                        discreetToggle),
+                settingRow("Show Original Names & Paths Inside App",
+                        "When authenticated inside FilzaLock, reveal real file names and paths alongside aliases.",
+                        showOrigToggle),
                 new Separator(),
                 statusLbl,
                 cmdLbl
         );
 
         body.getChildren().addAll(card, Controls.infoBanner(
-                "Note: Windows blocks double-clicking raw NTFS-locked files with Access Denied (intercepting arbitrary double-clicks requires a signed kernel driver). Use Right-Click → 'View with FilzaLock (PIN)' or double-click inside FilzaLock's Dashboard / My Locks.",
-                "banner-warning", Icons.ALERT, Icons.WARNING
+                "Discreet Presentation is a user-controlled privacy organization feature — it does not hide FilzaLock's installation, service registration, or startup entry, and never relies on Hidden attributes as a security boundary.",
+                "banner-info", Icons.INFO, Icons.LAVENDER
         ));
     }
 

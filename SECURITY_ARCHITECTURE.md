@@ -1,16 +1,43 @@
-# FilzaLock Security Architecture
+# FilzaLock Security Architecture Overview (v1.1.0)
 
-## 1. Layers
-- **Presentation (`view`):** JavaFX 21 UI (no crypto or ACL logic in views).
-- **Services (`service`):** `AuthService`, `LockService`, `VaultService`, `ActivityLogService`, `SettingsService`, `UninstallPrepService`, `SystemTrayService`.
-- **Security & Recovery (`security`, `recovery`):** `PasswordHasher` (PBKDF2WithHmacSHA256, 310,000 iterations, 256-bit random salt, constant-time compare), `PasswordPolicy` (min 6 chars), `RateLimitService` (persistent SQLite exponential backoff), `SessionManager` (inactivity auto-lock), `RecoveryKeyService` (120-bit `SecureRandom` keys), `StandaloneRecoveryCli` (zero JavaFX).
-- **Cryptography (`crypto`):** `CryptoUtils`, `ChunkedStreamCipher` (`.flblob` v1, 64 KiB streaming AES-256-GCM chunks, monotonic chunk nonce XORed into random 96-bit file base nonce, per-chunk AAD, `fsync` + atomic rename), `VaultContainer` (`.flvault` v1, independent password/recovery wrapping of 256-bit MVK, encrypted manifest, validated `.bak` sync).
-- **Windows Integration (`windows`, `integration`):** `WindowsAclService` (authoritative process token SID via `GetTokenInformation(TokenUser)`, native binary `PACL`/`GetAce`/`EqualSid` verification, `\\?\` long-path handling), `WindowsShortcutService` (env-var-safe PowerShell `WScript.Shell` `.lnk` launcher), `WindowsExplorerIntegrationService` (per-user `HKCU\Software\Classes` with `FilzaLockManaged=1` ownership marker).
-- **Persistence (`storage`):** SQLite WAL mode with `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, transactional schema migrations (`v1`→`v2`→`v3`), and automatic pre-migration database backups.
+```text
++-------------------------------------------------------------------+
+|  Windows Explorer (Cascading HKCU Menu: "Privacy")                |
+|  Double-Click .lnk  -->  FilzaLock.exe (GUI-only, no console)     |
++------------------------------+------------------------------------+
+                               | SingleInstanceManager (FileLock +
+                               | 256-bit loopback session token)
+                               v
++-------------------------------------------------------------------+
+|  FilzaLock Desktop GUI (Java 21 + JavaFX 21)                      |
+|  - Dashboard Protection Status (never green if service offline)   |
+|  - Standard Lock (NTFS ACLs + Hard-Link & FileIdentity TOCTOU)    |
+|  - Encrypted Vault (Streaming AES-256-GCM + manifestVersion)      |
+|  - Discreet Presentation (Aliases + reversible metadata)          |
+|  - Persistent SQLite Rate Limits & v4 Migrations w/ quick_check   |
+|  - PIN-Protected Exit (Ctrl+Q / Close / Tray; never unlocks)      |
++------------------------------+------------------------------------+
+                               | Named Pipe IPC (\\.\pipe\FilzaLock.ProtectionService.v1)
+                               | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
+                               | 4-byte length-prefixed JSON, <= 64 KiB, allowlist
+                               | ZERO secrets transported over IPC
+                               v
++-------------------------------------------------------------------+
+|  FilzaLockService (C# / .NET 10 Win32 SCM Service)                |
+|  - Identity: LocalService + unrestricted Service SID              |
+|  - PipeSecurity ACL: SYSTEM, Admins, explicitly bound user SID    |
+|  - RunAsClient caller SID check on every request                  |
+|  - StateStore: %ProgramData%\FilzaLock\service-state.json         |
+|    (atomic fsync write + .bak fallback + SHA-256 digest + seq)    |
+|  - Stop/Shutdown NEVER unlocks files or deletes lock records      |
++-------------------------------------------------------------------+
 
-## 2. Valid State Transitions (`protected_items`)
-- New item → `PENDING_LOCK` (snapshot persisted first) → `LOCKED` (after binary ACE read-back verification) or rolled back/deleted (or `ERROR` if rollback fails).
-- `LOCKED` → `PENDING_UNLOCK` → `UNLOCKED` (after ACL restore & accessibility verification) or `ERROR` / `MISSING`.
-- `UNLOCKED` → `PENDING_LOCK` → `LOCKED` (refreshes snapshot & verifies binary ACEs).
-- `PENDING_LOCK` / `PENDING_UNLOCK` discovered at startup → reconciled by `LockService.performCrashRecovery()`.
-- Permanent Unlock → restores ACL, clears `Hidden+System`, deletes `.lnk`, renames `.flzdata` back to original path, verifies accessibility, then deletes DB row (never deletes user files).
+Independent Emergency Recovery (Zero JavaFX, Zero Service required):
+  StandaloneRecoveryCli  -->  reads %LOCALAPPDATA%\FilzaLock\filzalock.db
+```
+
+## Key Design Decisions
+1. **Why a separate C#/.NET Win32 SCM service?** Windows SCM requires a native service dispatcher (`StartServiceCtrlDispatcherW`), and `.NET` provides first-class `PipeSecurity`, `NamedPipeServerStreamAcl`, and `WindowsIdentity` impersonation APIs with zero NuGet supply-chain risk.
+2. **Why no arbitrary ACL execution in the service?** Turning the service into an arbitrary privileged file broker widens the local privilege escalation (LPE) attack surface dramatically. `FilzaLockService` accepts only strictly allowlisted state-management commands and never executes shell commands or unrestricted path ACL edits.
+3. **Why Standard Lock remains honestly classified:** Even with a background service, files owned by the interactive Windows user remain modifiable via NTFS owner implicit `WRITE_DAC` unless file ownership is transferred to a dedicated privileged identity. Encrypted Vault (`AES-256-GCM`) provides true confidentiality against same-user, admin-offline, and disk-extraction threats.
+4. **Why GUI-only packaging?** `run-filzalock.bat` is strictly for development. Production builds use `jpackage` without `--win-console`, and `WindowsExplorerIntegrationService.isConsoleFreeCommand(...)` enforces zero-console Explorer, Startup, and shortcut targets.

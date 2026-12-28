@@ -38,7 +38,11 @@ public final class SettingsRepository {
                 getInt(map, "lockout_seconds", d.lockoutSeconds()),
                 getInt(map, "kdf_iterations", d.kdfIterations()),
                 map.getOrDefault("default_backup_dir", d.defaultBackupDirectory()),
-                getBool(map, "require_password_to_exit", d.requirePasswordToExit())
+                getBool(map, "require_password_to_exit", d.requirePasswordToExit()),
+                map.getOrDefault("explorer_menu_label", d.explorerMenuLabel()),
+                getBool(map, "discreet_presentation", d.discreetPresentationEnabled()),
+                getBool(map, "show_original_names_unlocked", d.showOriginalNamesWhenUnlocked()),
+                getBool(map, "startup_consent_given", d.startupConsentGiven())
         );
     }
 
@@ -55,6 +59,10 @@ public final class SettingsRepository {
             put(conn, "kdf_iterations", String.valueOf(settings.kdfIterations()));
             put(conn, "default_backup_dir", settings.defaultBackupDirectory() != null ? settings.defaultBackupDirectory() : "");
             put(conn, "require_password_to_exit", String.valueOf(settings.requirePasswordToExit()));
+            put(conn, "explorer_menu_label", settings.explorerMenuLabel() != null ? settings.explorerMenuLabel() : "Privacy");
+            put(conn, "discreet_presentation", String.valueOf(settings.discreetPresentationEnabled()));
+            put(conn, "show_original_names_unlocked", String.valueOf(settings.showOriginalNamesWhenUnlocked()));
+            put(conn, "startup_consent_given", String.valueOf(settings.startupConsentGiven()));
         });
     }
 
