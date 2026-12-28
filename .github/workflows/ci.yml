@@ -68,3 +68,19 @@ jobs:
         with:
           name: filzalock-windows-dist-unsigned
           path: target/dist/
+
+  dependency-scan:
+    name: Dependency Vulnerability Scan (OSV-Scanner)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Run OSV-Scanner on pom.xml
+        uses: google/osv-scanner-action/osv-scanner-action@b7e784d42d6abb3382061ad6219ec31318d506ec # v2.8.1
+        with:
+          scan-args: |-
+            --lockfile=pom.xml
+            --format=table

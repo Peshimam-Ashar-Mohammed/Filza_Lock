@@ -10,7 +10,8 @@ FilzaLock is built around honest security engineering: real cryptographic and OS
 - **Comparison:** Constant-time comparison via `MessageDigest.isEqual`.
 - **Rehashing:** Verifiers with iteration counts below the configured target are upgraded automatically on successful authentication.
 - **Lockout Backoff:** `BruteForceGuard` enforces temporary lockout after consecutive failed master logins (default 5 failures → 30s base cooldown with exponential backoff up to 15 min). State is persisted in SQLite so restarting FilzaLock does not reset lockout.
-- **Memory Hygiene:** Password `char[]` and derived key `byte[]` buffers are wiped (`Arrays.fill(..., 0)`) in `finally` blocks.
+- **Memory Hygiene:** Password `char[]` and derived key `byte[]` buffers are wiped (`Arrays.fill(..., 0)`) in `finally` blocks. Note: Java memory wiping is **best-effort** due to garbage-collector copying and immutable `String` instances inside JavaFX `PasswordField.getText()`.
+- **Exit Authorization Scope:** When `requirePasswordToExit` is enabled, closing FilzaLock prompts for the master PIN/password with persistent rate limiting (`SCOPE_MASTER_VERIFY`). This guards **only normal application shutdown**; it cannot prevent Task Manager, `Stop-Process`, or administrators from terminating the process.
 
 ## 2. Recovery Keys
 
@@ -40,6 +41,7 @@ Standard Lock protects files and folders **in place** without encrypting or relo
 - Because the **file owner implicitly retains `WRITE_DAC` and `READ_CONTROL`** on Windows NTFS via the Security Reference Monitor (and FilzaLock also retains `0x00060080` for non-elevated restoration), **the same Windows user can bypass Standard Lock directly** using `icacls`, `Set-Acl`, or File Explorer's Security tab without knowing the FilzaLock PIN.
 - Removing `WRITE_DAC` from the DACL alone would NOT prevent the owner from bypassing it; true enforcement would require a separate privileged broker service running under a dedicated Windows security identity (significantly higher complexity and elevated installation).
 - Windows **Administrators** and **offline disk access** can also bypass NTFS ACL protection.
+- Files with multiple NTFS hard links (`nNumberOfLinks > 1`) are not currently rejected by `WindowsFilesystemUtil`.
 - Temporary unlocking restores permissions until relocked. Reapplying ACLs on relock **cannot revoke handles already opened by external viewer applications**.
 - Use **Encrypted Vault (AES-256-GCM)** when true confidentiality or protection against same-user/offline access is required.
 
@@ -75,6 +77,7 @@ Encrypted Vault provides **true confidentiality and integrity** independent of N
 
 ### Limitations
 - Losing **both** the vault password and the vault recovery key permanently prevents decryption. There is no backdoor.
+- An attacker with write access to the vault directory could swap `vault.flmeta` with an older valid snapshot from the same vault (rollback attack) unless an external monotonic counter is maintained.
 - Virtual drive mounting (transparent Explorer browsing of decrypted vault contents) is not bundled because it requires a third-party Windows kernel filesystem driver (e.g., WinFsp or Dokany).
 
 ## 5. Logging & Privacy
