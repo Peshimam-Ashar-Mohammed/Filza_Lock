@@ -35,10 +35,25 @@ Standard Lock protects files and folders **in place** without encrypting or relo
 6. Reads back and verifies the applied DACL before marking the item `LOCKED`. On failure, rolls back immediately.
 7. On unlock or protection removal, restores the exact original SDDL and verifies actual file/directory accessibility.
 
-### Honest Limitations
-- Standard Lock is **not encryption**. File contents remain readable at the disk block level.
-- Windows **Administrators**, the **file owner** using tools like `takeown`/`icacls`, or **offline disk access** (e.g., booting another OS or removing the drive) can bypass NTFS ACL protection.
-- Temporary unlocking restores permissions until the user relocks the item. Auto-lock cannot revoke handles already opened by external processes.
+### Honest Limitations (CRITICAL)
+- Standard Lock is a **convenience access-control layer**, NOT encryption and NOT a hard security boundary against the same Windows user.
+- Because the **file owner implicitly retains `WRITE_DAC` and `READ_CONTROL`** on Windows NTFS via the Security Reference Monitor (and FilzaLock also retains `0x00060080` for non-elevated restoration), **the same Windows user can bypass Standard Lock directly** using `icacls`, `Set-Acl`, or File Explorer's Security tab without knowing the FilzaLock PIN.
+- Removing `WRITE_DAC` from the DACL alone would NOT prevent the owner from bypassing it; true enforcement would require a separate privileged broker service running under a dedicated Windows security identity (significantly higher complexity and elevated installation).
+- Windows **Administrators** and **offline disk access** can also bypass NTFS ACL protection.
+- Temporary unlocking restores permissions until relocked. Reapplying ACLs on relock **cannot revoke handles already opened by external viewer applications**.
+- Use **Encrypted Vault (AES-256-GCM)** when true confidentiality or protection against same-user/offline access is required.
+
+## 3b. Standalone Recovery CLI (Zero JavaFX Dependency)
+
+If the main GUI cannot start or has been removed, recover Standard Lock items directly from SQLite:
+
+```powershell
+java -cp "target\dist\filzalock-1.0.0.jar;target\dist\libs\*" `
+  com.filza.lock.recovery.StandaloneRecoveryCli --dry-run
+
+java -cp "target\dist\filzalock-1.0.0.jar;target\dist\libs\*" `
+  com.filza.lock.recovery.StandaloneRecoveryCli --restore-all --report recovery-report.txt
+```
 
 ## 4. Encrypted Vault (AES-256-GCM)
 

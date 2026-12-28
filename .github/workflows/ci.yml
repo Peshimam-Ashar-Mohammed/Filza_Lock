@@ -1,0 +1,55 @@
+name: FilzaLock CI
+
+on:
+  push:
+    branches: [ main, "audit/**" ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux-unit-tests:
+    name: Platform-Independent Unit Tests (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Run platform-independent unit tests
+        run: mvn -B test -Dtest=SecurityAndRecoveryTest,EncryptedVaultTest,DatabaseAndServiceTest,AuditRemediationTest
+
+  windows-full-build:
+    name: Full Build & Windows NTFS Integration Tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Compile, run ALL tests (including Windows NTFS ACL integration), and package
+        run: mvn -B package
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-surefire-reports
+          path: target/surefire-reports/
+
+      - name: Upload packaged FilzaLock distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: filzalock-windows-dist
+          path: target/dist/
