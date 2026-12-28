@@ -47,6 +47,7 @@ public final class LockService {
     private final PasswordHasher hasher;
     private final RecoveryKeyService recoveryKeyService;
     private final ActivityLogService activityLog;
+    private final com.filza.lock.security.RateLimitService rateLimiter;
 
     private final Object operationLock = new Object();
 
@@ -57,11 +58,23 @@ public final class LockService {
             RecoveryKeyService recoveryKeyService,
             ActivityLogService activityLog
     ) {
+        this(repository, protectionProvider, hasher, recoveryKeyService, activityLog, null);
+    }
+
+    public LockService(
+            ProtectedItemRepository repository,
+            FileProtectionProvider protectionProvider,
+            PasswordHasher hasher,
+            RecoveryKeyService recoveryKeyService,
+            ActivityLogService activityLog,
+            com.filza.lock.security.RateLimitService rateLimiter
+    ) {
         this.repository = repository;
         this.protectionProvider = protectionProvider;
         this.hasher = hasher;
         this.recoveryKeyService = recoveryKeyService;
         this.activityLog = activityLog;
+        this.rateLimiter = rateLimiter;
     }
 
     public List<ProtectedItem> getAllItems() {
@@ -204,10 +217,15 @@ public final class LockService {
                         com.filza.lock.windows.WindowsShortcutService.setHiddenSystem(targetPath, true);
                     }
 
+                    // TOCTOU revalidation immediately before mutating ACLs
+                    if (!Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)
+                            || protectionProvider.isReparsePointOrSymlink(targetPath)) {
+                        throw new WindowsProtectionException("Target changed or became a symlink/reparse point before ACL application.");
+                    }
                     protectionProvider.applyRestrictiveAcl(targetPath, isDir, snapshot);
-                    boolean verified = protectionProvider.verifyLocked(targetPath, isDir, snapshot);
-                    if (!verified) {
-                        throw new WindowsProtectionException("Lock verification failed.");
+                    var verifyRes = protectionProvider.verifyLockedDetailed(targetPath, isDir, snapshot);
+                    if (!verifyRes.locked()) {
+                        throw new WindowsProtectionException("Lock verification failed (" + verifyRes.diagnostic() + ").");
                     }
 
                     ProtectedItem locked = pending.withStatus(LockStatus.LOCKED, null, Instant.now());
@@ -423,11 +441,21 @@ public final class LockService {
                 ProtectedItem item = repository.findById(itemId).orElse(null);
                 if (item == null) return OperationResult.fail("Protected item not found.");
 
+                String scope = com.filza.lock.security.RateLimitService.itemScope(itemId);
+                if (rateLimiter != null && rateLimiter.isLockedOut(scope)) {
+                    return OperationResult.fail(rateLimiter.lockoutMessage(scope));
+                }
+
                 if (!hasher.verify(password, item.passwordVerifier())) {
+                    if (rateLimiter != null) rateLimiter.recordFailure(scope);
                     activityLog.record(ActivityEventType.ITEM_UNLOCK_FAILED, item.name(), item.path(), "DENIED",
                             "Incorrect password supplied.");
+                    if (rateLimiter != null && rateLimiter.isLockedOut(scope)) {
+                        return OperationResult.fail(rateLimiter.lockoutMessage(scope));
+                    }
                     return OperationResult.fail("Incorrect password for \"" + item.name() + "\".");
                 }
+                if (rateLimiter != null) rateLimiter.recordSuccess(scope);
 
                 Path path = Paths.get(item.path());
                 if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
@@ -508,9 +536,11 @@ public final class LockService {
 
                 ProtectedItem locked = withFreshSnap.withStatus(LockStatus.LOCKED, null, Instant.now());
                 repository.update(locked);
-                activityLog.record(ActivityEventType.ITEM_RELOCKED, locked.name(), locked.path(), "SUCCESS",
-                        "Item relocked and verified.");
-                return OperationResult.ok("Relocked \"" + locked.name() + "\".", locked);
+                activityLog.record(ActivityEventType.ITEM_RELOCKED, locked.name(), locked.displayPath(), "SUCCESS",
+                        "NTFS ACL reapplied. External apps with already-open handles may retain access until closed.");
+                return OperationResult.ok(
+                        "Relocked \"" + locked.name() + "\" (NTFS ACL reapplied). Note: any viewer app that already opened this item may continue accessing it until closed.",
+                        locked);
             } catch (Exception ex) {
                 try {
                     protectionProvider.restoreSnapshot(path, snapshot);
@@ -553,13 +583,25 @@ public final class LockService {
             synchronized (operationLock) {
                 ProtectedItem item = repository.findById(itemId).orElse(null);
                 if (item == null) return OperationResult.fail("Item not found.");
+                String scope = com.filza.lock.security.RateLimitService.itemRecoveryScope(itemId);
+                if (rateLimiter != null && rateLimiter.isLockedOut(scope)) {
+                    return OperationResult.fail(rateLimiter.lockoutMessage(scope));
+                }
                 if (!item.hasRecoveryKey() || item.recoveryKeyVerifier() == null) {
                     return OperationResult.fail("This item does not have an item-specific recovery key configured.");
                 }
                 if (!recoveryKeyService.verifyRecoveryKey(rawKey, item.recoveryKeyVerifier())) {
+                    if (rateLimiter != null) rateLimiter.recordFailure(scope);
                     activityLog.record(ActivityEventType.ITEM_UNLOCK_FAILED, item.name(), item.path(), "DENIED",
                             "Invalid item recovery key submitted.");
+                    if (rateLimiter != null && rateLimiter.isLockedOut(scope)) {
+                        return OperationResult.fail(rateLimiter.lockoutMessage(scope));
+                    }
                     return OperationResult.fail("Invalid recovery key for this item.");
+                }
+                if (rateLimiter != null) {
+                    rateLimiter.recordSuccess(scope);
+                    rateLimiter.recordSuccess(com.filza.lock.security.RateLimitService.itemScope(itemId));
                 }
                 String err = PasswordPolicy.validate(newPassword, confirm);
                 if (err != null) return OperationResult.fail(err);

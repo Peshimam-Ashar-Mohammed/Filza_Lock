@@ -123,11 +123,14 @@ public final class DatabaseManager implements AutoCloseable {
 
             List<Migration> migrations = List.of(
                     new Migration(1, "Initial FilzaLock schema", DatabaseManager::migrationV1),
-                    new Migration(2, "Add double-click launcher columns", DatabaseManager::migrationV2)
+                    new Migration(2, "Add double-click launcher columns", DatabaseManager::migrationV2),
+                    new Migration(3, "Add persistent scoped rate_limits table", DatabaseManager::migrationV3)
             );
 
             for (Migration m : migrations) {
                 if (!isMigrationApplied(conn, m.version())) {
+                    // Create a safety backup of an existing non-empty DB before applying migrations
+                    backupDatabaseBeforeMigration(m.version());
                     log.info("Applying database migration v{}: {}", m.version(), m.description());
                     m.action().accept(conn);
                     try (PreparedStatement ps = conn.prepareStatement(
@@ -141,6 +144,24 @@ public final class DatabaseManager implements AutoCloseable {
             }
             return null;
         });
+    }
+
+    private void backupDatabaseBeforeMigration(int targetVersion) {
+        try {
+            var dbFile = paths.getDatabasePath();
+            if (!Files.exists(dbFile) || Files.size(dbFile) == 0) {
+                return;
+            }
+            var backupDir = paths.getBackupsDir();
+            Files.createDirectories(backupDir);
+            var backupFile = backupDir.resolve("filzalock.db.pre-v" + targetVersion + ".bak");
+            if (!Files.exists(backupFile)) {
+                Files.copy(dbFile, backupFile);
+                log.info("Created pre-migration database backup at {}", backupFile);
+            }
+        } catch (IOException e) {
+            log.warn("Could not create pre-migration DB backup before v{}: {}", targetVersion, e.getMessage());
+        }
     }
 
     private boolean isMigrationApplied(Connection conn, int version) throws SQLException {
@@ -239,6 +260,19 @@ public final class DatabaseManager implements AutoCloseable {
             st.execute("ALTER TABLE protected_items ADD COLUMN original_path TEXT");
             st.execute("ALTER TABLE protected_items ADD COLUMN launcher_path TEXT");
             st.execute("CREATE INDEX IF NOT EXISTS idx_items_original_path ON protected_items(original_path)");
+        }
+    }
+
+    private static void migrationV3(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            st.execute("""
+                    CREATE TABLE IF NOT EXISTS rate_limits (
+                        scope TEXT PRIMARY KEY,
+                        failed_attempts INTEGER NOT NULL DEFAULT 0,
+                        locked_until INTEGER,
+                        updated_at INTEGER NOT NULL
+                    )
+                    """);
         }
     }
 

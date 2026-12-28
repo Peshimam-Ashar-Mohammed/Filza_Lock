@@ -132,6 +132,7 @@ public final class ChunkedStreamCipher {
                 out.flush();
             }
 
+            syncFileDurably(tempFile);
             atomicMove(tempFile, targetBlob);
             return new EncryptResult(totalPlain, totalEncrypted, CryptoUtils.toHex(sha256.digest()));
         } catch (Throwable t) {
@@ -154,6 +155,9 @@ public final class ChunkedStreamCipher {
             AtomicBoolean cancelled,
             LongConsumer progressBytes
     ) throws IOException {
+        if (targetFile != null && Files.exists(targetFile)) {
+            throw new IOException("Refusing to overwrite existing destination file: " + targetFile);
+        }
         Path tempFile = targetFile != null
                 ? targetFile.resolveSibling(targetFile.getFileName() + ".tmp." + UUID.randomUUID())
                 : null;
@@ -171,73 +175,91 @@ public final class ChunkedStreamCipher {
                          : OutputStream.nullOutputStream()) {
 
                 byte[] magic = new byte[4];
-                in.readFully(magic);
-                if (!Arrays.equals(MAGIC, magic)) {
-                    throw new VaultCryptoException("Invalid encrypted blob header magic");
-                }
-                byte version = in.readByte();
-                if (version != FORMAT_VERSION) {
-                    throw new VaultCryptoException("Unsupported blob format version: " + version);
-                }
-                int chunkSize = in.readInt();
-                if (chunkSize <= 0 || chunkSize > 16 * 1024 * 1024) {
-                    throw new VaultCryptoException("Invalid chunk size in blob header: " + chunkSize);
-                }
+                byte version;
+                int chunkSize;
                 byte[] fileIdBytes = new byte[16];
-                in.readFully(fileIdBytes);
-                if (expectedFileId != null && !Arrays.equals(uuidToBytes(expectedFileId), fileIdBytes)) {
-                    throw new VaultCryptoException("Blob file ID does not match expected vault entry (possible swap/tampering)");
-                }
                 byte[] baseNonce = new byte[CryptoUtils.NONCE_BYTES];
-                in.readFully(baseNonce);
-
-                long chunkIndex = 0;
-                boolean sawFinal = false;
-
-                while (!sawFinal) {
-                    if (cancelled != null && cancelled.get()) {
-                        throw new IOException("Operation cancelled by user");
+                try {
+                    in.readFully(magic);
+                    if (!Arrays.equals(MAGIC, magic)) {
+                        throw new VaultCryptoException("Invalid encrypted blob header magic");
                     }
-                    int ctLen;
-                    try {
-                        ctLen = in.readInt();
-                    } catch (EOFException e) {
-                        throw new VaultCryptoException("Encrypted blob is truncated (missing final chunk)");
+                    version = in.readByte();
+                    if (version != FORMAT_VERSION) {
+                        throw new VaultCryptoException("Unsupported blob format version: " + version);
                     }
-                    if (ctLen < CryptoUtils.TAG_BYTES || ctLen > chunkSize + CryptoUtils.TAG_BYTES) {
-                        throw new VaultCryptoException("Invalid ciphertext chunk length: " + ctLen);
+                    chunkSize = in.readInt();
+                    if (chunkSize <= 0 || chunkSize > 16 * 1024 * 1024) {
+                        throw new VaultCryptoException("Invalid chunk size in blob header: " + chunkSize);
                     }
-                    byte finalFlag = in.readByte();
-                    if (finalFlag != 0 && finalFlag != 1) {
-                        throw new VaultCryptoException("Invalid chunk final flag: " + finalFlag);
+                    in.readFully(fileIdBytes);
+                    if (expectedFileId != null && !Arrays.equals(uuidToBytes(expectedFileId), fileIdBytes)) {
+                        throw new VaultCryptoException("Blob file ID does not match expected vault entry (possible swap/tampering)");
                     }
-                    boolean isFinal = (finalFlag == 1);
+                    in.readFully(baseNonce);
+                } catch (EOFException e) {
+                    throw new VaultCryptoException("Encrypted blob header is truncated", e);
+                }
 
-                    byte[] ct = new byte[ctLen];
-                    try {
-                        in.readFully(ct);
-                    } catch (EOFException e) {
-                        throw new VaultCryptoException("Encrypted blob is truncated mid-chunk");
-                    }
+                try {
+                    long chunkIndex = 0;
+                    boolean sawFinal = false;
 
-                    byte[] aad = buildChunkAad(fileIdBytes, chunkIndex, isFinal);
-                    byte[] nonce = CryptoUtils.deriveChunkNonce(baseNonce, chunkIndex);
-                    byte[] plain = CryptoUtils.decryptGcm(masterVaultKey, nonce, ct, aad);
-
-                    try {
-                        sha256.update(plain);
-                        out.write(plain);
-                        totalDecrypted += plain.length;
-                        if (progressBytes != null) {
-                            progressBytes.accept(plain.length);
+                    while (!sawFinal) {
+                        if (cancelled != null && cancelled.get()) {
+                            throw new IOException("Operation cancelled by user");
                         }
-                    } finally {
-                        SensitiveData.wipe(plain);
-                        SensitiveData.wipe(ct);
-                    }
+                        if (chunkIndex >= CryptoUtils.MAX_CHUNKS_PER_FILE) {
+                            throw new VaultCryptoException("Encrypted blob exceeds maximum supported chunk count");
+                        }
+                        int ctLen;
+                        try {
+                            ctLen = in.readInt();
+                        } catch (EOFException e) {
+                            throw new VaultCryptoException("Encrypted blob is truncated (missing final chunk)");
+                        }
+                        if (ctLen < CryptoUtils.TAG_BYTES || ctLen > chunkSize + CryptoUtils.TAG_BYTES) {
+                            throw new VaultCryptoException("Invalid ciphertext chunk length: " + ctLen);
+                        }
+                        byte finalFlag;
+                        try {
+                            finalFlag = in.readByte();
+                        } catch (EOFException e) {
+                            throw new VaultCryptoException("Encrypted blob is truncated before chunk final flag");
+                        }
+                        if (finalFlag != 0 && finalFlag != 1) {
+                            throw new VaultCryptoException("Invalid chunk final flag: " + finalFlag);
+                        }
+                        boolean isFinal = (finalFlag == 1);
 
-                    sawFinal = isFinal;
-                    chunkIndex++;
+                        byte[] ct = new byte[ctLen];
+                        try {
+                            in.readFully(ct);
+                        } catch (EOFException e) {
+                            throw new VaultCryptoException("Encrypted blob is truncated mid-chunk");
+                        }
+
+                        byte[] aad = buildChunkAad(fileIdBytes, chunkIndex, isFinal);
+                        byte[] nonce = CryptoUtils.deriveChunkNonce(baseNonce, chunkIndex);
+                        byte[] plain = CryptoUtils.decryptGcm(masterVaultKey, nonce, ct, aad);
+
+                        try {
+                            sha256.update(plain);
+                            out.write(plain);
+                            totalDecrypted += plain.length;
+                            if (progressBytes != null) {
+                                progressBytes.accept(plain.length);
+                            }
+                        } finally {
+                            SensitiveData.wipe(plain);
+                            SensitiveData.wipe(ct);
+                        }
+
+                        sawFinal = isFinal;
+                        chunkIndex++;
+                    }
+                } finally {
+                    SensitiveData.wipe(baseNonce);
                 }
 
                 // Ensure no unexpected trailing garbage was appended
@@ -254,7 +276,8 @@ public final class ChunkedStreamCipher {
             }
 
             if (tempFile != null && targetFile != null) {
-                atomicMove(tempFile, targetFile);
+                syncFileDurably(tempFile);
+                atomicMoveNoReplace(tempFile, targetFile);
             }
             return new DecryptResult(totalDecrypted, actualHash);
         } catch (Throwable t) {
@@ -299,11 +322,32 @@ public final class ChunkedStreamCipher {
         return buf.array();
     }
 
+    public static void syncFileDurably(Path path) {
+        if (path == null || !Files.exists(path)) return;
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
+                path, java.nio.file.StandardOpenOption.WRITE)) {
+            ch.force(true);
+        } catch (IOException | UnsupportedOperationException ignored) {
+            // Some virtual filesystems do not support fsync; atomic rename still proceeds safely.
+        }
+    }
+
     static void atomicMove(Path source, Path target) throws IOException {
         try {
             Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } catch (AtomicMoveNotSupportedException e) {
             Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    /**
+     * Moves a newly decrypted export without ever replacing an existing destination (closes TOCTOU overwrite race).
+     */
+    static void atomicMoveNoReplace(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(source, target);
         }
     }
 }

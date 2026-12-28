@@ -44,13 +44,22 @@ public final class VaultService {
         public boolean allHealthy() { return failures.isEmpty(); }
     }
 
+    public record OrphanReport(List<Path> orphanedBlobs, List<Path> tempFiles, long totalBytes) {
+        public boolean hasOrphans() { return !orphanedBlobs.isEmpty() || !tempFiles.isEmpty(); }
+    }
+
+    public record BackupHealthReport(boolean healthy, String backupPath, int blobCount, String message) {}
+
     public record ImportProgress(int currentFileIndex, int totalFiles, String currentFileName, long bytesProcessed) {}
+
+    private static final String IMPORT_JOURNAL_FILE = "import.journal.tmp";
 
     private final VaultRepository repository;
     private final AppPaths paths;
     private final RecoveryKeyService recoveryKeyService;
     private final ActivityLogService activityLog;
     private final int defaultKdfIterations;
+    private final com.filza.lock.security.RateLimitService rateLimiter;
 
     private final Map<String, VaultContainer.UnlockedVault> unlockedVaults = new ConcurrentHashMap<>();
 
@@ -61,11 +70,23 @@ public final class VaultService {
             ActivityLogService activityLog,
             int defaultKdfIterations
     ) {
+        this(repository, paths, recoveryKeyService, activityLog, defaultKdfIterations, null);
+    }
+
+    public VaultService(
+            VaultRepository repository,
+            AppPaths paths,
+            RecoveryKeyService recoveryKeyService,
+            ActivityLogService activityLog,
+            int defaultKdfIterations,
+            com.filza.lock.security.RateLimitService rateLimiter
+    ) {
         this.repository = repository;
         this.paths = paths;
         this.recoveryKeyService = recoveryKeyService;
         this.activityLog = activityLog;
         this.defaultKdfIterations = defaultKdfIterations;
+        this.rateLimiter = rateLimiter;
     }
 
     public List<EncryptedVault> getAllVaults() {
@@ -138,18 +159,27 @@ public final class VaultService {
 
     public VaultContainer.UnlockedVault unlockVault(String vaultId, char[] password) throws IOException {
         try {
+            String scope = com.filza.lock.security.RateLimitService.vaultScope(vaultId);
+            if (rateLimiter != null && rateLimiter.isLockedOut(scope)) {
+                throw new VaultCryptoException(rateLimiter.lockoutMessage(scope));
+            }
             EncryptedVault record = repository.findById(vaultId)
                     .orElseThrow(() -> new IllegalArgumentException("Vault not found."));
             Path dir = Paths.get(record.vaultPath());
             try {
                 VaultContainer.UnlockedVault unlocked = VaultContainer.unlockWithPassword(dir, password);
+                if (rateLimiter != null) rateLimiter.recordSuccess(scope);
                 unlockedVaults.put(vaultId, unlocked);
                 activityLog.record(ActivityEventType.VAULT_UNLOCKED, record.name(), record.vaultPath(), "SUCCESS",
                         "Vault key unwrapped and manifest decrypted.");
                 return unlocked;
             } catch (VaultCryptoException e) {
+                if (rateLimiter != null) rateLimiter.recordFailure(scope);
                 activityLog.record(ActivityEventType.VAULT_AUTH_FAILED, record.name(), record.vaultPath(), "DENIED",
                         "Incorrect vault password or tampered header.");
+                if (rateLimiter != null && rateLimiter.isLockedOut(scope)) {
+                    throw new VaultCryptoException(rateLimiter.lockoutMessage(scope), e);
+                }
                 throw e;
             }
         } finally {
@@ -225,86 +255,202 @@ public final class VaultService {
         }
 
         List<VaultEntry> added = new ArrayList<>();
+        List<Path> createdBlobs = new ArrayList<>();
         Path blobsDir = vault.getVaultDir().resolve(VaultContainer.BLOBS_DIR);
         Files.createDirectories(blobsDir);
+        Path journalPath = vault.getVaultDir().resolve(IMPORT_JOURNAL_FILE);
+        StringBuilder journalLines = new StringBuilder();
 
         int idx = 0;
         long bytesSoFar = 0;
 
-        for (Path file : filesToImport) {
-            if (cancelled != null && cancelled.get()) {
-                throw new IOException("Import cancelled by user.");
-            }
-            idx++;
-            String relPath = baseRoot.relativize(file).toString().replace('\\', '/');
-            UUID fileId = UUID.randomUUID();
-            String blobName = fileId + ".flblob";
-            Path blobPath = blobsDir.resolve(blobName);
-            final int curIdx = idx;
-            final long baseBytes = bytesSoFar;
+        try {
+            for (Path file : filesToImport) {
+                if (cancelled != null && cancelled.get()) {
+                    throw new IOException("Import cancelled by user.");
+                }
+                idx++;
+                String relPath = baseRoot.relativize(file).toString().replace('\\', '/');
+                UUID fileId = UUID.randomUUID();
+                String blobName = fileId + ".flblob";
+                Path blobPath = blobsDir.resolve(blobName);
+                final int curIdx = idx;
+                final long baseBytes = bytesSoFar;
 
-            ChunkedStreamCipher.EncryptResult enc = ChunkedStreamCipher.encryptFile(
-                    file, blobPath, vault.getMasterVaultKey(), fileId, cancelled,
-                    delta -> {
-                        if (progressCallback != null) {
-                            progressCallback.accept(new ImportProgress(curIdx, filesToImport.size(),
-                                    file.getFileName().toString(), baseBytes + delta));
+                // Record intended blob in transaction journal before writing
+                journalLines.append(blobName).append('\n');
+                Files.writeString(journalPath, journalLines.toString());
+
+                ChunkedStreamCipher.EncryptResult enc = ChunkedStreamCipher.encryptFile(
+                        file, blobPath, vault.getMasterVaultKey(), fileId, cancelled,
+                        delta -> {
+                            if (progressCallback != null) {
+                                progressCallback.accept(new ImportProgress(curIdx, filesToImport.size(),
+                                        file.getFileName().toString(), baseBytes + delta));
+                            }
                         }
+                );
+                createdBlobs.add(blobPath);
+                bytesSoFar += enc.originalBytes();
+
+                // Verify encrypted blob immediately after creation
+                try {
+                    ChunkedStreamCipher.verifyBlob(blobPath, vault.getMasterVaultKey(), fileId, enc.sha256Hex());
+                } catch (Exception verifyEx) {
+                    Files.deleteIfExists(blobPath);
+                    createdBlobs.remove(blobPath);
+                    throw new VaultCryptoException("Post-encryption verification failed for " + file.getFileName(), verifyEx);
+                }
+
+                Instant modTime;
+                try {
+                    modTime = Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toInstant();
+                } catch (IOException e) {
+                    modTime = Instant.now();
+                }
+
+                VaultEntry entry = new VaultEntry(
+                        fileId.toString(),
+                        blobName,
+                        relPath,
+                        file.getFileName().toString(),
+                        false,
+                        enc.originalBytes(),
+                        enc.encryptedBytes(),
+                        enc.sha256Hex(),
+                        Instant.now(),
+                        modTime
+                );
+                added.add(entry);
+            }
+
+            for (Path dir : emptyDirs) {
+                String relPath = baseRoot.relativize(dir).toString().replace('\\', '/');
+                VaultEntry dirEntry = new VaultEntry(
+                        UUID.randomUUID().toString(),
+                        null,
+                        relPath,
+                        dir.getFileName().toString(),
+                        true,
+                        0, 0, null,
+                        Instant.now(), Instant.now()
+                );
+                added.add(dirEntry);
+            }
+
+            // Atomic manifest commit: add entries to live list ONLY if saveManifest succeeds!
+            int originalCount = vault.getEntries().size();
+            vault.getEntries().addAll(added);
+            try {
+                VaultContainer.saveManifest(vault);
+            } catch (Throwable commitErr) {
+                while (vault.getEntries().size() > originalCount) {
+                    vault.getEntries().remove(vault.getEntries().size() - 1);
+                }
+                throw commitErr;
+            }
+            Files.deleteIfExists(journalPath);
+            syncVaultStats(vault);
+            activityLog.record(ActivityEventType.VAULT_ENCRYPT_COMPLETED, vault.getName(), normSource.toString(),
+                    "SUCCESS", "Encrypted and verified " + filesToImport.size() + " file(s). Originals preserved.");
+            return added;
+        } catch (Throwable t) {
+            // Roll back uncommitted blobs from this failed/cancelled import batch (originals untouched!)
+            for (Path blob : createdBlobs) {
+                try {
+                    Files.deleteIfExists(blob);
+                } catch (IOException delEx) {
+                    log.warn("Could not roll back uncommitted blob {}: {}", blob, delEx.getMessage());
+                }
+            }
+            try {
+                Files.deleteIfExists(journalPath);
+            } catch (IOException ignored) {}
+            if (t instanceof IOException io) throw io;
+            if (t instanceof RuntimeException re) throw re;
+            throw new IOException("Vault import failed and was rolled back cleanly: " + t.getMessage(), t);
+        }
+    }
+
+    /**
+     * Detects orphaned encrypted blobs and leftover temporary files inside an unlocked vault.
+     */
+    public OrphanReport detectOrphanedBlobs(String vaultId) throws IOException {
+        VaultContainer.UnlockedVault vault = requireUnlocked(vaultId);
+        Path blobsDir = vault.getVaultDir().resolve(VaultContainer.BLOBS_DIR);
+        java.util.Set<String> referenced = new java.util.HashSet<>();
+        for (VaultEntry e : vault.getEntries()) {
+            if (!e.directory() && e.blobId() != null) {
+                referenced.add(e.blobId());
+            }
+        }
+        List<Path> orphans = new ArrayList<>();
+        List<Path> temps = new ArrayList<>();
+        long totalBytes = 0;
+
+        if (Files.isDirectory(blobsDir)) {
+            try (var stream = Files.list(blobsDir)) {
+                for (Path p : stream.toList()) {
+                    if (!Files.isRegularFile(p)) continue;
+                    String fn = p.getFileName().toString();
+                    if (fn.contains(".tmp.")) {
+                        temps.add(p);
+                        totalBytes += Files.size(p);
+                    } else if (fn.endsWith(".flblob") && !referenced.contains(fn)) {
+                        orphans.add(p);
+                        totalBytes += Files.size(p);
                     }
-            );
-            bytesSoFar += enc.originalBytes();
-
-            // Verify encrypted blob immediately after creation
-            try {
-                ChunkedStreamCipher.verifyBlob(blobPath, vault.getMasterVaultKey(), fileId, enc.sha256Hex());
-            } catch (Exception verifyEx) {
-                Files.deleteIfExists(blobPath);
-                throw new VaultCryptoException("Post-encryption verification failed for " + file.getFileName(), verifyEx);
+                }
             }
+        }
+        Path journal = vault.getVaultDir().resolve(IMPORT_JOURNAL_FILE);
+        if (Files.exists(journal)) {
+            temps.add(journal);
+            totalBytes += Files.size(journal);
+        }
+        return new OrphanReport(orphans, temps, totalBytes);
+    }
 
-            Instant modTime;
-            try {
-                modTime = Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toInstant();
-            } catch (IOException e) {
-                modTime = Instant.now();
+    public int cleanupOrphanedBlobs(String vaultId, boolean dryRun) throws IOException {
+        OrphanReport report = detectOrphanedBlobs(vaultId);
+        if (dryRun) {
+            return report.orphanedBlobs().size() + report.tempFiles().size();
+        }
+        int deleted = 0;
+        for (Path p : report.orphanedBlobs()) {
+            if (Files.deleteIfExists(p)) deleted++;
+        }
+        for (Path p : report.tempFiles()) {
+            if (Files.deleteIfExists(p)) deleted++;
+        }
+        return deleted;
+    }
+
+    public BackupHealthReport checkBackupHealth(EncryptedVault vault) {
+        if (vault.lastBackupPath() == null || vault.lastBackupPath().isBlank()) {
+            return new BackupHealthReport(false, null, 0, "No backup has been created yet.");
+        }
+        Path dir = Paths.get(vault.lastBackupPath());
+        if (!Files.isDirectory(dir)) {
+            return new BackupHealthReport(false, dir.toString(), 0, "Backup directory is missing or disconnected.");
+        }
+        try {
+            VaultContainer.HeaderLoadResult hdr = VaultContainer.readHeaderWithFallback(dir);
+            Path blobs = dir.resolve(VaultContainer.BLOBS_DIR);
+            int blobCount = 0;
+            if (Files.isDirectory(blobs)) {
+                try (var s = Files.list(blobs)) {
+                    blobCount = (int) s.filter(p -> p.getFileName().toString().endsWith(".flblob")).count();
+                }
             }
-
-            VaultEntry entry = new VaultEntry(
-                    fileId.toString(),
-                    blobName,
-                    relPath,
-                    file.getFileName().toString(),
-                    false,
-                    enc.originalBytes(),
-                    enc.encryptedBytes(),
-                    enc.sha256Hex(),
-                    Instant.now(),
-                    modTime
-            );
-            vault.getEntries().add(entry);
-            added.add(entry);
+            String note = hdr.recoveredFromBackup()
+                    ? "Warning: primary backup header damaged; fallback header valid."
+                    : "Backup header valid (" + blobCount + " encrypted blob(s)).";
+            return new BackupHealthReport(!hdr.recoveredFromBackup() && blobCount >= vault.fileCount(),
+                    dir.toString(), blobCount, note);
+        } catch (Exception e) {
+            return new BackupHealthReport(false, dir.toString(), 0, "Backup health check failed: " + e.getMessage());
         }
-
-        for (Path dir : emptyDirs) {
-            String relPath = baseRoot.relativize(dir).toString().replace('\\', '/');
-            VaultEntry dirEntry = new VaultEntry(
-                    UUID.randomUUID().toString(),
-                    null,
-                    relPath,
-                    dir.getFileName().toString(),
-                    true,
-                    0, 0, null,
-                    Instant.now(), Instant.now()
-            );
-            vault.getEntries().add(dirEntry);
-            added.add(dirEntry);
-        }
-
-        VaultContainer.saveManifest(vault);
-        syncVaultStats(vault);
-        activityLog.record(ActivityEventType.VAULT_ENCRYPT_COMPLETED, vault.getName(), normSource.toString(),
-                "SUCCESS", "Encrypted and verified " + filesToImport.size() + " file(s). Originals preserved.");
-        return added;
     }
 
     public Path exportEntry(String vaultId, VaultEntry entry, Path destinationDir, AtomicBoolean cancelled)
@@ -452,15 +598,27 @@ public final class VaultService {
             String err = PasswordPolicy.validate(newPassword, confirmation);
             if (err != null) throw new IllegalArgumentException(err);
 
+            String scope = com.filza.lock.security.RateLimitService.vaultRecoveryScope(vaultId);
+            if (rateLimiter != null && rateLimiter.isLockedOut(scope)) {
+                throw new VaultCryptoException(rateLimiter.lockoutMessage(scope));
+            }
             EncryptedVault record = repository.findById(vaultId)
                     .orElseThrow(() -> new IllegalArgumentException("Vault not found."));
             VaultContainer.UnlockedVault uv;
             try {
                 uv = VaultContainer.unlockWithRecoveryKey(Paths.get(record.vaultPath()), rawRecoveryKey);
             } catch (VaultCryptoException e) {
+                if (rateLimiter != null) rateLimiter.recordFailure(scope);
                 activityLog.record(ActivityEventType.VAULT_AUTH_FAILED, record.name(), record.vaultPath(),
                         "DENIED", "Invalid vault recovery key.");
+                if (rateLimiter != null && rateLimiter.isLockedOut(scope)) {
+                    throw new VaultCryptoException(rateLimiter.lockoutMessage(scope), e);
+                }
                 throw e;
+            }
+            if (rateLimiter != null) {
+                rateLimiter.recordSuccess(scope);
+                rateLimiter.recordSuccess(com.filza.lock.security.RateLimitService.vaultScope(vaultId));
             }
             VaultContainer.rewrapPassword(uv, newPassword, defaultKdfIterations);
             repository.updateKdfIterations(vaultId, defaultKdfIterations);

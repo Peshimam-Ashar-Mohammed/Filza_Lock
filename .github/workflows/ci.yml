@@ -1,0 +1,86 @@
+name: FilzaLock CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [ main, "audit/**" ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux-unit-tests:
+    name: Platform-Independent Unit Tests (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Run platform-independent unit & security regression tests
+        run: mvn -B test -Dtest=SecurityAndRecoveryTest,EncryptedVaultTest,DatabaseAndServiceTest,AuditRemediationTest
+
+  windows-full-build:
+    name: Full Build, Windows NTFS Tests & Release Checks
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Compile, run ALL tests (including Windows NTFS ACL integration), and package
+        run: mvn -B package
+
+      - name: Smoke-test Standalone Recovery CLI (--help, zero JavaFX)
+        shell: pwsh
+        run: |
+          java -cp "target\dist\filzalock-1.0.0.jar;target\dist\libs\*" com.filza.lock.recovery.StandaloneRecoveryCli --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate SHA-256 checksums for packaged artifacts
+        shell: pwsh
+        run: |
+          Get-FileHash "target\dist\filzalock-1.0.0.jar" -Algorithm SHA256 | Format-List | Out-File -FilePath "target\dist\SHA256SUMS.txt" -Encoding utf8
+          Get-Content "target\dist\SHA256SUMS.txt"
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-surefire-reports
+          path: target/surefire-reports/
+
+      - name: Upload packaged FilzaLock distribution & checksums (unsigned build)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: filzalock-windows-dist-unsigned
+          path: target/dist/
+
+  dependency-scan:
+    name: Dependency Vulnerability Scan (OSV-Scanner)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Run OSV-Scanner on pom.xml
+        uses: google/osv-scanner-action/osv-scanner-action@b7e784d42d6abb3382061ad6219ec31318d506ec # v2.8.1
+        with:
+          scan-args: |-
+            --lockfile=pom.xml
+            --format=table
