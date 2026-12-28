@@ -167,18 +167,22 @@ public final class WindowsShortcutService {
             }
             shellLink = slRef.getValue();
 
-            checkHr(callComInt(shellLink, VTABLE_SL_SET_PATH, new WString(targetPath)), "IShellLinkW::SetPath");
+            String canonicalTarget = canonicalizeIfExists(targetPath);
+            String canonicalWorkDir = canonicalizeIfExists(workingDir);
+            String canonicalIcon = canonicalizeIfExists(iconPath);
+
+            checkHr(callComInt(shellLink, VTABLE_SL_SET_PATH, new WString(canonicalTarget)), "IShellLinkW::SetPath");
             if (arguments != null && !arguments.isEmpty()) {
                 checkHr(callComInt(shellLink, VTABLE_SL_SET_ARGUMENTS, new WString(arguments)), "IShellLinkW::SetArguments");
             }
-            if (workingDir != null && !workingDir.isEmpty()) {
-                checkHr(callComInt(shellLink, VTABLE_SL_SET_WORKDIR, new WString(workingDir)), "IShellLinkW::SetWorkingDirectory");
+            if (canonicalWorkDir != null && !canonicalWorkDir.isEmpty()) {
+                checkHr(callComInt(shellLink, VTABLE_SL_SET_WORKDIR, new WString(canonicalWorkDir)), "IShellLinkW::SetWorkingDirectory");
             }
             if (description != null && !description.isEmpty()) {
                 checkHr(callComInt(shellLink, VTABLE_SL_SET_DESCRIPTION, new WString(description)), "IShellLinkW::SetDescription");
             }
-            if (iconPath != null && !iconPath.isEmpty()) {
-                checkHr(callComInt(shellLink, VTABLE_SL_SET_ICON_LOCATION, new WString(iconPath), iconIndex), "IShellLinkW::SetIconLocation");
+            if (canonicalIcon != null && !canonicalIcon.isEmpty()) {
+                checkHr(callComInt(shellLink, VTABLE_SL_SET_ICON_LOCATION, new WString(canonicalIcon), iconIndex), "IShellLinkW::SetIconLocation");
             }
 
             PointerByReference pfRef = new PointerByReference();
@@ -239,9 +243,9 @@ public final class WindowsShortcutService {
             char[] iconBuf = new char[1024];
             IntByReference iconIdx = new IntByReference();
 
-            callComInt(shellLink, VTABLE_SL_GET_PATH, pathBuf, pathBuf.length, Pointer.NULL, 0);
-            callComInt(shellLink, VTABLE_SL_GET_ARGUMENTS, argsBuf, argsBuf.length);
-            callComInt(shellLink, VTABLE_SL_GET_ICON_LOCATION, iconBuf, iconBuf.length, iconIdx);
+            checkHr(callComInt(shellLink, VTABLE_SL_GET_PATH, pathBuf, pathBuf.length, Pointer.NULL, 0), "IShellLinkW::GetPath");
+            checkHr(callComInt(shellLink, VTABLE_SL_GET_ARGUMENTS, argsBuf, argsBuf.length), "IShellLinkW::GetArguments");
+            checkHr(callComInt(shellLink, VTABLE_SL_GET_ICON_LOCATION, iconBuf, iconBuf.length, iconIdx), "IShellLinkW::GetIconLocation");
 
             return new ShortcutDetails(
                     Native.toString(pathBuf),
@@ -293,6 +297,23 @@ public final class WindowsShortcutService {
     private static void checkHr(int hr, String operation) throws IOException {
         if (hr < 0) {
             throw new IOException(String.format("%s failed (HRESULT 0x%08X).", operation, hr));
+        }
+    }
+
+    /**
+     * Resolves Windows 8.3 short paths (e.g. C:\Users\RUNNER~1\...) to canonical long paths
+     * when the target already exists so shortcuts stay consistent across Win32 Shell APIs.
+     */
+    private static String canonicalizeIfExists(String rawPath) {
+        if (rawPath == null || rawPath.isBlank()) return rawPath;
+        try {
+            Path p = Paths.get(rawPath);
+            if (Files.exists(p, LinkOption.NOFOLLOW_LINKS)) {
+                return p.toRealPath(LinkOption.NOFOLLOW_LINKS).toString();
+            }
+            return p.toAbsolutePath().normalize().toString();
+        } catch (Exception ignored) {
+            return rawPath;
         }
     }
 

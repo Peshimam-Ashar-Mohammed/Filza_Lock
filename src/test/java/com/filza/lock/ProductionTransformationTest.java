@@ -528,6 +528,7 @@ class ProductionTransformationTest {
     void nativeComShortcutCreationPreservesUnicodeDoubleSpacesAndRejectsShells(@TempDir Path tempDir) throws Exception {
         Path fakeExe = tempDir.resolve("FilzaLock.exe");
         Files.writeString(fakeExe, "stub");
+        Path canonicalExe = fakeExe.toRealPath(java.nio.file.LinkOption.NOFOLLOW_LINKS);
         Path lnk = tempDir.resolve("My  Protected  Folder \u00e9.lnk");
         String args = "--action=view --path=\"" + tempDir.resolve(".My  Protected  Folder \u00e9.flzdata") + "\"";
 
@@ -537,11 +538,31 @@ class ProductionTransformationTest {
         assertTrue(Files.size(lnk) > 100, "Generated .lnk file must be a valid Windows Shell Link binary");
 
         var details = com.filza.lock.windows.WindowsShortcutService.readShortcutNative(lnk);
-        assertTrue(details.targetPath().equalsIgnoreCase(fakeExe.toString()),
-                "Target mismatch: " + details.targetPath());
+        // Compare against canonical long path AND physical file identity (Windows runners use 8.3 short paths like RUNNER~1 in %TEMP%)
+        assertTrue(details.targetPath().equalsIgnoreCase(canonicalExe.toString()),
+                "Target mismatch: got=" + details.targetPath() + " expected=" + canonicalExe);
+        assertTrue(Files.isSameFile(Paths.get(details.targetPath()), fakeExe),
+                "Shortcut target must resolve to the exact same physical file");
         assertEquals(args, details.arguments());
-        assertTrue(details.iconPath().equalsIgnoreCase(fakeExe.toString()));
+        assertTrue(details.iconPath().equalsIgnoreCase(canonicalExe.toString()),
+                "Icon path mismatch: got=" + details.iconPath() + " expected=" + canonicalExe);
         assertEquals(0, details.iconIndex());
+
+        // Also test explicitly passing an 8.3 short path (mirrors GitHub Actions C:\Users\RUNNER~1\... behavior)
+        char[] shortBuf = new char[1024];
+        int shortLen = com.sun.jna.platform.win32.Kernel32.INSTANCE.GetShortPathName(
+                canonicalExe.toString(), shortBuf, shortBuf.length);
+        if (shortLen > 0) {
+            String shortPath = new String(shortBuf, 0, shortLen);
+            Path shortLnk = tempDir.resolve("ShortPathCheck.lnk");
+            com.filza.lock.windows.WindowsShortcutService.createShortcutNative(
+                    shortLnk, shortPath, args, tempDir.toString(), "Short Path Test", shortPath, 0);
+            var shortDetails = com.filza.lock.windows.WindowsShortcutService.readShortcutNative(shortLnk);
+            assertTrue(shortDetails.targetPath().equalsIgnoreCase(canonicalExe.toString()),
+                    "Short-path shortcut must canonicalize to long path: got=" + shortDetails.targetPath());
+            assertTrue(Files.isSameFile(Paths.get(shortDetails.targetPath()), fakeExe));
+            assertTrue(shortDetails.iconPath().equalsIgnoreCase(canonicalExe.toString()));
+        }
 
         // Verify production WindowsShortcutService contains NO PowerShell / cmd.exe / WScript process spawns
         String src = Files.readString(Paths.get("src/main/java/com/filza/lock/windows/WindowsShortcutService.java"),
