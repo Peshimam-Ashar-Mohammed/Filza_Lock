@@ -218,9 +218,9 @@ public final class LockService {
                     }
 
                     protectionProvider.applyRestrictiveAcl(targetPath, isDir, snapshot);
-                    boolean verified = protectionProvider.verifyLocked(targetPath, isDir, snapshot);
-                    if (!verified) {
-                        throw new WindowsProtectionException("Lock verification failed.");
+                    var verifyRes = protectionProvider.verifyLockedDetailed(targetPath, isDir, snapshot);
+                    if (!verifyRes.locked()) {
+                        throw new WindowsProtectionException("Lock verification failed (" + verifyRes.diagnostic() + ").");
                     }
 
                     ProtectedItem locked = pending.withStatus(LockStatus.LOCKED, null, Instant.now());

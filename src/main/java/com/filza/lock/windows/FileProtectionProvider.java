@@ -10,6 +10,19 @@ import java.nio.file.Path;
  */
 public interface FileProtectionProvider {
 
+    /**
+     * Structured outcome from independently reading back and inspecting the live ACL.
+     */
+    record AclVerificationResult(
+            boolean locked,
+            boolean daclProtected,
+            int deniedMask,
+            int requiredDenyMask,
+            boolean inheritanceValid,
+            String targetSid,
+            String diagnostic
+    ) {}
+
     boolean isSupportedPlatform();
 
     FilesystemInfo inspectFilesystem(Path path);
@@ -23,6 +36,12 @@ public interface FileProtectionProvider {
     void restoreSnapshot(Path path, AclSnapshot snapshot);
 
     boolean verifyLocked(Path path, boolean isDirectory, AclSnapshot snapshot);
+
+    default AclVerificationResult verifyLockedDetailed(Path path, boolean isDirectory, AclSnapshot snapshot) {
+        boolean ok = verifyLocked(path, isDirectory, snapshot);
+        return new AclVerificationResult(ok, ok, ok ? 1 : 0, 1, ok,
+                snapshot != null ? snapshot.userSid() : "", ok ? "Locked (provider check)" : "Not locked");
+    }
 
     boolean verifyAccessible(Path path, boolean isDirectory);
 

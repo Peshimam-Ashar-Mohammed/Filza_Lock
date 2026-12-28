@@ -129,6 +129,8 @@ public final class DatabaseManager implements AutoCloseable {
 
             for (Migration m : migrations) {
                 if (!isMigrationApplied(conn, m.version())) {
+                    // Create a safety backup of an existing non-empty DB before applying migrations
+                    backupDatabaseBeforeMigration(m.version());
                     log.info("Applying database migration v{}: {}", m.version(), m.description());
                     m.action().accept(conn);
                     try (PreparedStatement ps = conn.prepareStatement(
@@ -142,6 +144,24 @@ public final class DatabaseManager implements AutoCloseable {
             }
             return null;
         });
+    }
+
+    private void backupDatabaseBeforeMigration(int targetVersion) {
+        try {
+            var dbFile = paths.getDatabasePath();
+            if (!Files.exists(dbFile) || Files.size(dbFile) == 0) {
+                return;
+            }
+            var backupDir = paths.getBackupsDir();
+            Files.createDirectories(backupDir);
+            var backupFile = backupDir.resolve("filzalock.db.pre-v" + targetVersion + ".bak");
+            if (!Files.exists(backupFile)) {
+                Files.copy(dbFile, backupFile);
+                log.info("Created pre-migration database backup at {}", backupFile);
+            }
+        } catch (IOException e) {
+            log.warn("Could not create pre-migration DB backup before v{}: {}", targetVersion, e.getMessage());
+        }
     }
 
     private boolean isMigrationApplied(Connection conn, int version) throws SQLException {

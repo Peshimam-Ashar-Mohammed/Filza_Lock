@@ -143,12 +143,36 @@ class WindowsAclIntegrationTest {
                 try (var s = Files.list(backingPath)) { s.toList(); }
             });
 
+            // Verify native binary ACE structure directly on a locked folder
+            var binCheck = aclService.verifyLockedDetailed(
+                    Path.of(lnkLock.item().path()),
+                    true,
+                    new com.filza.lock.model.AclSnapshot(
+                            lnkLock.item().originalSddl(),
+                            lnkLock.item().ownerSid(),
+                            lnkLock.item().inheritanceProtected(),
+                            lnkLock.item().userSid(),
+                            lnkLock.item().filesystem(),
+                            lnkLock.item().createdAt()
+                    )
+            );
+            assertTrue(binCheck.locked(), binCheck.diagnostic());
+            assertTrue(binCheck.daclProtected(), binCheck.diagnostic());
+            assertTrue(binCheck.inheritanceValid(), binCheck.diagnostic());
+            assertEquals(WindowsAclService.DENY_DATA_MASK_INT,
+                    binCheck.deniedMask() & WindowsAclService.DENY_DATA_MASK_INT, binCheck.diagnostic());
+
             // Permanent Unlock restores original folder name, removes .lnk, restores ACL & contents
             assertTrue(lockService.removeProtection(lnkLock.item().id(), "123456".toCharArray()).success());
             assertFalse(Files.exists(launcherPath), ".lnk launcher must be removed on Permanent Unlock");
             assertFalse(Files.exists(backingPath), "Backing folder must be renamed back");
             assertTrue(Files.isDirectory(launcherFolder), "Original folder must exist again");
             assertEquals("Certificate contents intact", Files.readString(certFile, StandardCharsets.UTF_8));
+
+            // 5. Verify authoritative process token SID resolution is non-empty valid S-1-* SID
+            String tokenSid = aclService.getCurrentUserSid();
+            assertNotNull(tokenSid);
+            assertTrue(tokenSid.startsWith("S-1-"), "Expected valid Windows SID, got: " + tokenSid);
         }
     }
 }
