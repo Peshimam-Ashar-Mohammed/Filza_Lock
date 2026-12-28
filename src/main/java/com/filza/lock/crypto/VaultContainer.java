@@ -196,15 +196,17 @@ public final class VaultContainer {
                 || header.passwordSalt == null || header.wrappedKeyByPassword == null
                 || header.recoverySalt == null || header.wrappedKeyByRecovery == null
                 || header.manifestNonce == null || header.encryptedManifest == null
-                || header.kdfIterations < 10_000) {
-            throw new VaultCryptoException("Vault header is missing required cryptographic fields");
+                || !PasswordHasher.ALGORITHM.equals(header.kdfAlgorithm)
+                || header.kdfIterations < 10_000
+                || header.kdfIterations > 5_000_000) {
+            throw new VaultCryptoException("Vault header is missing required cryptographic fields or has invalid KDF parameters");
         }
         return header;
     }
 
     public static UnlockedVault unlockWithPassword(Path vaultDir, char[] password) throws IOException {
         VaultHeader header = readHeader(vaultDir);
-        byte[] pwSalt = Base64.getDecoder().decode(header.passwordSalt);
+        byte[] pwSalt = decodeBase64Strict(header.passwordSalt, "passwordSalt");
         byte[] pwKey = PasswordHasher.deriveKey(password, pwSalt, header.kdfIterations, CryptoUtils.KEY_BYTES * 8);
         try {
             byte[] mvk = CryptoUtils.unwrapKey(pwKey, header.wrappedKeyByPassword, aad("pwkey", header.vaultId));
@@ -217,7 +219,7 @@ public final class VaultContainer {
 
     public static UnlockedVault unlockWithRecoveryKey(Path vaultDir, String recoveryKey) throws IOException {
         VaultHeader header = readHeader(vaultDir);
-        byte[] recSalt = Base64.getDecoder().decode(header.recoverySalt);
+        byte[] recSalt = decodeBase64Strict(header.recoverySalt, "recoverySalt");
         char[] normalized = RecoveryKeyService.normalize(recoveryKey);
         byte[] recKey = PasswordHasher.deriveKey(normalized, recSalt, header.kdfIterations, CryptoUtils.KEY_BYTES * 8);
         try {
@@ -231,9 +233,15 @@ public final class VaultContainer {
     }
 
     public static void saveManifest(UnlockedVault vault) throws IOException {
-        vault.getHeader().updatedAtEpochMs = Instant.now().toEpochMilli();
-        encryptManifestInto(vault.getHeader(), vault.getMasterVaultKey(), vault.getEntries());
-        writeHeaderAtomically(vault.getVaultDir(), vault.getHeader());
+        VaultHeader staged = copyHeader(vault.getHeader());
+        staged.updatedAtEpochMs = Instant.now().toEpochMilli();
+        encryptManifestInto(staged, vault.getMasterVaultKey(), vault.getEntries());
+        writeHeaderAtomically(vault.getVaultDir(), staged);
+        // Only mutate live header AFTER durable atomic commit succeeds
+        VaultHeader live = vault.getHeader();
+        live.manifestNonce = staged.manifestNonce;
+        live.encryptedManifest = staged.encryptedManifest;
+        live.updatedAtEpochMs = staged.updatedAtEpochMs;
     }
 
     public static void rewrapPassword(UnlockedVault vault, char[] newPassword, int kdfIterations) throws IOException {
@@ -330,8 +338,11 @@ public final class VaultContainer {
     }
 
     private static List<VaultEntry> decryptManifest(VaultHeader header, byte[] mvk) throws IOException {
-        byte[] nonce = Base64.getDecoder().decode(header.manifestNonce);
-        byte[] ct = Base64.getDecoder().decode(header.encryptedManifest);
+        byte[] nonce = decodeBase64Strict(header.manifestNonce, "manifestNonce");
+        byte[] ct = decodeBase64Strict(header.encryptedManifest, "encryptedManifest");
+        if (nonce.length != CryptoUtils.NONCE_BYTES) {
+            throw new VaultCryptoException("Invalid manifest nonce length: " + nonce.length);
+        }
         byte[] json = CryptoUtils.decryptGcm(mvk, nonce, ct, aad("manifest", header.vaultId));
         try {
             ManifestPayload payload = MAPPER.readValue(json, ManifestPayload.class);
@@ -357,20 +368,36 @@ public final class VaultContainer {
         Path meta = vaultDir.resolve(META_FILE);
         Path backup = vaultDir.resolve(META_BACKUP_FILE);
         Path temp = vaultDir.resolve(META_FILE + ".tmp." + UUID.randomUUID());
-        byte[] bytes = MAPPER.writeValueAsBytes(header);
-        Files.write(temp, bytes);
-        ChunkedStreamCipher.syncFileDurably(temp);
+        try {
+            byte[] bytes = MAPPER.writeValueAsBytes(header);
+            Files.write(temp, bytes);
+            ChunkedStreamCipher.syncFileDurably(temp);
 
-        // Validate staged bytes before replacing primary
-        parseAndValidateHeader(temp);
-        ChunkedStreamCipher.atomicMove(temp, meta);
+            // Validate staged bytes before replacing primary
+            parseAndValidateHeader(temp);
+            ChunkedStreamCipher.atomicMove(temp, meta);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
 
         // Synchronize vault.flmeta.bak with the newly validated latest committed header
         // so fallback recovery never reverts to a stale pre-import manifest!
         Path bakTemp = vaultDir.resolve(META_BACKUP_FILE + ".tmp." + UUID.randomUUID());
-        Files.copy(meta, bakTemp, StandardCopyOption.REPLACE_EXISTING);
-        ChunkedStreamCipher.syncFileDurably(bakTemp);
-        ChunkedStreamCipher.atomicMove(bakTemp, backup);
+        try {
+            Files.copy(meta, bakTemp, StandardCopyOption.REPLACE_EXISTING);
+            ChunkedStreamCipher.syncFileDurably(bakTemp);
+            ChunkedStreamCipher.atomicMove(bakTemp, backup);
+        } finally {
+            Files.deleteIfExists(bakTemp);
+        }
+    }
+
+    private static byte[] decodeBase64Strict(String encoded, String fieldName) {
+        try {
+            return Base64.getDecoder().decode(encoded);
+        } catch (IllegalArgumentException e) {
+            throw new VaultCryptoException("Malformed Base64 encoding in vault header field: " + fieldName, e);
+        }
     }
 
     private static byte[] aad(String purpose, String vaultId) {

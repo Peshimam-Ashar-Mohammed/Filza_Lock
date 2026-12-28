@@ -159,6 +159,8 @@ class WindowsAclIntegrationTest {
             assertTrue(binCheck.locked(), binCheck.diagnostic());
             assertTrue(binCheck.daclProtected(), binCheck.diagnostic());
             assertTrue(binCheck.inheritanceValid(), binCheck.diagnostic());
+            assertTrue(binCheck.diagnostic().contains("allowBeforeDeny=false"), binCheck.diagnostic());
+            assertTrue(binCheck.diagnostic().contains("systemFull=true"), binCheck.diagnostic());
             assertEquals(WindowsAclService.DENY_DATA_MASK_INT,
                     binCheck.deniedMask() & WindowsAclService.DENY_DATA_MASK_INT, binCheck.diagnostic());
 

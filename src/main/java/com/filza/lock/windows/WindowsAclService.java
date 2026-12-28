@@ -409,28 +409,58 @@ public final class WindowsAclService implements FileProtectionProvider {
                 int inheritedDenyFlags = 0;
                 int allowCount = 0;
                 int denyCount = 0;
+                boolean sawAllowForTargetBeforeDeny = false;
+                boolean sawDenyForTarget = false;
+                boolean sawSystemFullControl = false;
 
-                for (int i = 0; i < info.aceCount; i++) {
-                    PointerByReference aceRef = new PointerByReference();
-                    if (!Advapi32Ext.INSTANCE.GetAce(dacl, i, aceRef)) {
-                        continue;
-                    }
-                    Pointer ace = aceRef.getValue();
-                    int aceType = ace.getByte(0) & 0xFF;
-                    int aceFlags = ace.getByte(1) & 0xFF;
-                    int mask = ace.getInt(4);
-                    Pointer aceSid = ace.share(8);
+                PointerByReference systemSidRef = new PointerByReference();
+                boolean hasSystemSid = Advapi32Ext.INSTANCE.ConvertStringSidToSidW(
+                        new WString("S-1-5-18"), systemSidRef);
+                Pointer systemSid = hasSystemSid ? systemSidRef.getValue() : null;
 
-                    if (aceType == ACCESS_DENIED_ACE_TYPE) {
-                        denyCount++;
-                        if (Advapi32Ext.INSTANCE.EqualSid(aceSid, targetSid)) {
-                            if ((aceFlags & INHERIT_ONLY_ACE) == 0) {
-                                deniedMask |= mask;
-                            }
-                            inheritedDenyFlags |= aceFlags;
+                try {
+                    for (int i = 0; i < info.aceCount; i++) {
+                        PointerByReference aceRef = new PointerByReference();
+                        if (!Advapi32Ext.INSTANCE.GetAce(dacl, i, aceRef)) {
+                            continue;
                         }
-                    } else if (aceType == ACCESS_ALLOWED_ACE_TYPE) {
-                        allowCount++;
+                        Pointer ace = aceRef.getValue();
+                        int aceType = ace.getByte(0) & 0xFF;
+                        int aceFlags = ace.getByte(1) & 0xFF;
+                        int aceSize = ace.getShort(2) & 0xFFFF;
+                        // Standard ACCESS_ALLOWED/DENIED ACE header (4) + mask (4) + min SID (8) = 16 bytes
+                        if (aceSize < 16) {
+                            log.warn("Skipping malformed short ACE (size={}) at index {}", aceSize, i);
+                            continue;
+                        }
+                        int mask = ace.getInt(4);
+                        Pointer aceSid = ace.share(8);
+
+                        if (aceType == ACCESS_DENIED_ACE_TYPE) {
+                            denyCount++;
+                            if (Advapi32Ext.INSTANCE.EqualSid(aceSid, targetSid)) {
+                                sawDenyForTarget = true;
+                                if ((aceFlags & INHERIT_ONLY_ACE) == 0) {
+                                    deniedMask |= mask;
+                                }
+                                inheritedDenyFlags |= aceFlags;
+                            }
+                        } else if (aceType == ACCESS_ALLOWED_ACE_TYPE) {
+                            allowCount++;
+                            if (Advapi32Ext.INSTANCE.EqualSid(aceSid, targetSid) && !sawDenyForTarget) {
+                                if ((mask & DENY_DATA_MASK_INT) != 0) {
+                                    sawAllowForTargetBeforeDeny = true;
+                                }
+                            }
+                            if (systemSid != null && Advapi32Ext.INSTANCE.EqualSid(aceSid, systemSid)
+                                    && (mask & 0x001F01FF) == 0x001F01FF) {
+                                sawSystemFullControl = true;
+                            }
+                        }
+                    }
+                } finally {
+                    if (systemSid != null) {
+                        Kernel32.INSTANCE.LocalFree(systemSid);
                     }
                 }
 
@@ -438,12 +468,14 @@ public final class WindowsAclService implements FileProtectionProvider {
                 boolean inheritanceValid = !isDirectory
                         || ((inheritedDenyFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))
                         == (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE));
-                boolean ok = protectedDacl && maskComplete && inheritanceValid;
+                boolean ok = protectedDacl && maskComplete && inheritanceValid
+                        && !sawAllowForTargetBeforeDeny && sawSystemFullControl;
 
                 String diag = String.format(
-                        "sid=%s protected=%s aceCount=%d (deny=%d,allow=%d) deniedMask=0x%08X required=0x%08X inheritFlags=0x%02X inheritOk=%s",
+                        "sid=%s protected=%s aceCount=%d (deny=%d,allow=%d) deniedMask=0x%08X required=0x%08X inheritFlags=0x%02X inheritOk=%s allowBeforeDeny=%s systemFull=%s",
                         targetSidStr, protectedDacl, info.aceCount, denyCount, allowCount,
-                        deniedMask, DENY_DATA_MASK_INT, inheritedDenyFlags, inheritanceValid
+                        deniedMask, DENY_DATA_MASK_INT, inheritedDenyFlags, inheritanceValid,
+                        sawAllowForTargetBeforeDeny, sawSystemFullControl
                 );
                 if (!ok) {
                     log.warn("Binary ACL verification FAILED for {}: {}", norm, diag);

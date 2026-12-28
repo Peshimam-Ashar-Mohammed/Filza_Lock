@@ -217,6 +217,11 @@ public final class LockService {
                         com.filza.lock.windows.WindowsShortcutService.setHiddenSystem(targetPath, true);
                     }
 
+                    // TOCTOU revalidation immediately before mutating ACLs
+                    if (!Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)
+                            || protectionProvider.isReparsePointOrSymlink(targetPath)) {
+                        throw new WindowsProtectionException("Target changed or became a symlink/reparse point before ACL application.");
+                    }
                     protectionProvider.applyRestrictiveAcl(targetPath, isDir, snapshot);
                     var verifyRes = protectionProvider.verifyLockedDetailed(targetPath, isDir, snapshot);
                     if (!verifyRes.locked()) {

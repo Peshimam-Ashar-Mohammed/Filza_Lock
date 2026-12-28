@@ -268,4 +268,177 @@ class AuditRemediationTest {
             assertEquals(LockStatus.UNLOCKED, item.status());
         }
     }
+
+    @Test
+    void verifyMasterPasswordRateLimitedWipesBuffersAndProtectsPasswordChangeAndRotation(@TempDir Path tempDir) throws Exception {
+        AppPaths paths = new AppPaths(tempDir.resolve("appdata"));
+        try (DatabaseManager db = new DatabaseManager(paths);
+             SessionManager session = new SessionManager()) {
+            PasswordHasher hasher = new PasswordHasher(15_000);
+            RecoveryKeyService rks = new RecoveryKeyService(hasher);
+            ActivityLogService logs = new ActivityLogService(new ActivityLogRepository(db));
+            RateLimitService rl = new RateLimitService(new RateLimitRepository(db), 3, 20);
+            MasterAuthRepository authRepo = new MasterAuthRepository(db);
+            AuthService auth = new AuthService(authRepo, hasher, rks, new BruteForceGuard(3, 20), session, logs, rl);
+
+            String recKey = auth.generateNewRecoveryKey();
+            auth.completeOnboarding("123456".toCharArray(), "123456".toCharArray(), recKey);
+
+            // Caller char[] buffer must be wiped on success and failure
+            char[] goodBuf = "123456".toCharArray();
+            assertTrue(auth.verifyMasterPasswordRateLimited(goodBuf, "App Exit").success());
+            assertArrayEquals(new char[goodBuf.length], goodBuf);
+
+            char[] badBuf = "000000".toCharArray();
+            assertFalse(auth.verifyMasterPasswordRateLimited(badBuf, "App Exit").success());
+            assertArrayEquals(new char[badBuf.length], badBuf);
+            assertFalse(auth.verifyMasterPasswordRateLimited("000000".toCharArray(), "App Exit").success());
+            var lockedOut = auth.verifyMasterPasswordRateLimited("000000".toCharArray(), "App Exit");
+            assertFalse(lockedOut.success());
+            assertTrue(lockedOut.lockoutRemainingSeconds() > 0);
+
+            // Even correct password is blocked on exit, password change, and recovery rotation
+            assertFalse(auth.verifyMasterPasswordRateLimited("123456".toCharArray(), "App Exit").success());
+            assertTrue(auth.changeMasterPassword("123456".toCharArray(), "654321".toCharArray(), "654321".toCharArray())
+                    .lockoutRemainingSeconds() > 0);
+            assertThrows(IllegalArgumentException.class,
+                    () -> auth.rotateMasterRecoveryKey("123456".toCharArray()));
+
+            // Persisted lockout survives creating a fresh RateLimitService instance (simulated restart)
+            RateLimitService rlAfterRestart = new RateLimitService(new RateLimitRepository(db), 3, 20);
+            assertTrue(rlAfterRestart.isLockedOut(RateLimitService.SCOPE_MASTER_VERIFY));
+
+            // Recovery key reset must also clear persisted login lockout in master_auth table
+            authRepo.updateLockoutState(5, Instant.now().plusSeconds(60));
+            assertTrue(auth.resetMasterPasswordWithRecoveryKey(recKey, "654321".toCharArray(), "654321".toCharArray()).success());
+            assertEquals(0, authRepo.find().orElseThrow().failedAttempts());
+            assertNull(authRepo.find().orElseThrow().lockedUntil());
+        }
+    }
+
+    @Test
+    void chunkedStreamCipherAdversarialTruncationAndHeaderTampering(@TempDir Path tempDir) throws Exception {
+        byte[] key = CryptoUtils.randomBytes(CryptoUtils.KEY_BYTES);
+        byte[] wrongKey = CryptoUtils.randomBytes(CryptoUtils.KEY_BYTES);
+        UUID fileId = UUID.randomUUID();
+        Path src = tempDir.resolve("secret.bin");
+        Path blob = tempDir.resolve("secret.flblob");
+        Files.writeString(src, "Top-secret payload for adversarial tamper testing.", StandardCharsets.UTF_8);
+        var enc = ChunkedStreamCipher.encryptFile(src, blob, key, fileId, null, null);
+        byte[] raw = Files.readAllBytes(blob);
+        int headerSize = 4 + 1 + 4 + 16 + 12;
+
+        // 1. Truncated header (< 37 bytes) -> VaultCryptoException (not raw EOFException)
+        Path truncHeader = tempDir.resolve("trunc-hdr.flblob");
+        Files.write(truncHeader, java.util.Arrays.copyOf(raw, 12));
+        assertThrows(VaultCryptoException.class,
+                () -> ChunkedStreamCipher.verifyBlob(truncHeader, key, fileId, enc.sha256Hex()));
+
+        // 2. Truncated right before finalFlag byte (header + 4-byte length only)
+        Path truncBeforeFlag = tempDir.resolve("trunc-flag.flblob");
+        Files.write(truncBeforeFlag, java.util.Arrays.copyOf(raw, headerSize + 4));
+        assertThrows(VaultCryptoException.class,
+                () -> ChunkedStreamCipher.verifyBlob(truncBeforeFlag, key, fileId, enc.sha256Hex()));
+
+        // 3. Truncated mid-chunk
+        Path truncMid = tempDir.resolve("trunc-mid.flblob");
+        Files.write(truncMid, java.util.Arrays.copyOf(raw, raw.length - 5));
+        assertThrows(VaultCryptoException.class,
+                () -> ChunkedStreamCipher.verifyBlob(truncMid, key, fileId, enc.sha256Hex()));
+
+        // 4. Corrupted GCM authentication tag bit flip
+        byte[] flipped = raw.clone();
+        flipped[flipped.length - 1] ^= 0x01;
+        Path flippedBlob = tempDir.resolve("flipped.flblob");
+        Files.write(flippedBlob, flipped);
+        assertThrows(VaultCryptoException.class,
+                () -> ChunkedStreamCipher.verifyBlob(flippedBlob, key, fileId, enc.sha256Hex()));
+
+        // 5. Trailing appended byte after final chunk
+        byte[] trailing = java.util.Arrays.copyOf(raw, raw.length + 1);
+        trailing[trailing.length - 1] = 0x42;
+        Path trailingBlob = tempDir.resolve("trailing.flblob");
+        Files.write(trailingBlob, trailing);
+        assertThrows(VaultCryptoException.class,
+                () -> ChunkedStreamCipher.verifyBlob(trailingBlob, key, fileId, enc.sha256Hex()));
+
+        // 6. Wrong key
+        assertThrows(VaultCryptoException.class,
+                () -> ChunkedStreamCipher.verifyBlob(blob, wrongKey, fileId, enc.sha256Hex()));
+
+        // 7. Vault metadata KDF parameter / algorithm / Base64 validation
+        Path vaultDir = tempDir.resolve("meta-tamper-vault");
+        RecoveryKeyService rks = new RecoveryKeyService(new PasswordHasher(15_000));
+        String rk = rks.generateRecoveryKey();
+        VaultContainer.createVault(vaultDir, "MetaTest", "123456".toCharArray(), rk, 15_000, rks).closeAndWipe();
+        Path meta = vaultDir.resolve(VaultContainer.META_FILE);
+        Path bak = vaultDir.resolve(VaultContainer.META_BACKUP_FILE);
+        String validJson = Files.readString(meta, StandardCharsets.UTF_8);
+
+        // Tamper both primary and backup to force validation failure
+        String badAlgo = validJson.replace("PBKDF2WithHmacSHA256", "FAKE_KDF");
+        Files.writeString(meta, badAlgo, StandardCharsets.UTF_8);
+        Files.writeString(bak, badAlgo, StandardCharsets.UTF_8);
+        assertThrows(VaultCryptoException.class, () -> VaultContainer.readHeader(vaultDir));
+
+        String hugeIters = validJson.replace("15000", "99999999");
+        Files.writeString(meta, hugeIters, StandardCharsets.UTF_8);
+        Files.writeString(bak, hugeIters, StandardCharsets.UTF_8);
+        assertThrows(VaultCryptoException.class, () -> VaultContainer.readHeader(vaultDir));
+    }
+
+    @Test
+    void recoveryFailureNeverDeletesRecoveryRecordOrMarksUnlocked(@TempDir Path tempDir) throws Exception {
+        AppPaths paths = new AppPaths(tempDir.resolve("appdata"));
+        Path target = tempDir.resolve("fail-restore.txt");
+        Files.writeString(target, "important");
+
+        FileProtectionProvider failingRestore = new FileProtectionProvider() {
+            final Set<String> locked = new HashSet<>();
+            @Override public boolean isSupportedPlatform() { return true; }
+            @Override public FilesystemInfo inspectFilesystem(Path path) {
+                return new FilesystemInfo("C:\\", "NTFS", true, "NTFS");
+            }
+            @Override public boolean isReparsePointOrSymlink(Path path) { return false; }
+            @Override public AclSnapshot captureSnapshot(Path path) {
+                return new AclSnapshot("O:S-1-5-21-1G:S-1-5-21-1D:PAI(A;;FA;;;S-1-5-21-1)",
+                        "S-1-5-21-1", false, "S-1-5-21-1", "NTFS", Instant.now());
+            }
+            @Override public void applyRestrictiveAcl(Path path, boolean isDirectory, AclSnapshot snapshot) {
+                locked.add(path.toAbsolutePath().normalize().toString());
+            }
+            @Override public void restoreSnapshot(Path path, AclSnapshot snapshot) {
+                throw new com.filza.lock.windows.WindowsProtectionException("Simulated ACL restore failure");
+            }
+            @Override public boolean verifyLocked(Path path, boolean isDirectory, AclSnapshot snapshot) {
+                return locked.contains(path.toAbsolutePath().normalize().toString());
+            }
+            @Override public boolean verifyAccessible(Path path, boolean isDirectory) {
+                return false;
+            }
+            @Override public String getCurrentUserSid() { return "S-1-5-21-1"; }
+            @Override public String getLimitationNotice() { return "Mock"; }
+        };
+
+        try (DatabaseManager db = new DatabaseManager(paths)) {
+            PasswordHasher hasher = new PasswordHasher(15_000);
+            RecoveryKeyService rks = new RecoveryKeyService(hasher);
+            ActivityLogService logs = new ActivityLogService(new ActivityLogRepository(db));
+            LockService locks = new LockService(new ProtectedItemRepository(db), failingRestore, hasher, rks, logs);
+            var res = locks.lockNewItem(target, "123456".toCharArray(), "123456".toCharArray(), null);
+            assertTrue(res.success());
+        }
+
+        var report = StandaloneRecoveryCli.run(paths, failingRestore, false, null);
+        assertFalse(report.allOk());
+        assertEquals(1, report.failed());
+
+        try (DatabaseManager db = new DatabaseManager(paths)) {
+            var items = new ProtectedItemRepository(db).findAll();
+            assertEquals(1, items.size(), "Failed restoration must never silently delete recovery record");
+            assertEquals(LockStatus.LOCKED, items.get(0).status(), "Failed restoration must never mark item unlocked");
+            assertNotNull(items.get(0).originalSddl());
+            assertFalse(items.get(0).originalSddl().isBlank());
+        }
+    }
 }

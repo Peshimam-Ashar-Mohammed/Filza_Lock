@@ -32,6 +32,8 @@ public final class FilzaLockApp extends Application {
     private AppContext ctx;
     private Stage primaryStage;
     private CliArgs cliArgs;
+    private Stage activeExitStage;
+    private final java.util.concurrent.atomic.AtomicBoolean shuttingDown = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public static void launchApp(String[] args) {
         launchArgs = args != null ? args : new String[0];
@@ -172,6 +174,9 @@ public final class FilzaLockApp extends Application {
     }
 
     private void requestAuthorizedExit() {
+        if (shuttingDown.get()) {
+            return;
+        }
         boolean needAuth = ctx.getAuthService().isSetupComplete()
                 && ctx.getSettingsService().getSettings().requirePasswordToExit();
         if (!needAuth) {
@@ -181,7 +186,15 @@ public final class FilzaLockApp extends Application {
             return;
         }
 
+        // Prevent multiple concurrent exit authorization dialogs
+        if (activeExitStage != null && activeExitStage.isShowing()) {
+            activeExitStage.toFront();
+            activeExitStage.requestFocus();
+            return;
+        }
+
         Stage exitStage = new Stage();
+        activeExitStage = exitStage;
         exitStage.initModality(javafx.stage.Modality.APPLICATION_MODAL);
         exitStage.setTitle("FilzaLock — Authorize Shutdown");
         exitStage.setResizable(false);
@@ -196,9 +209,9 @@ public final class FilzaLockApp extends Application {
         javafx.scene.control.Label title = new javafx.scene.control.Label("Exit FilzaLock?");
         title.setStyle("-fx-font-size: 18px; -fx-font-weight: bold; -fx-text-fill: #F2EDF8;");
         javafx.scene.control.Label desc = new javafx.scene.control.Label(
-                "Enter your master PIN or password to shut down FilzaLock.");
+                "Enter your master PIN or password to shut down FilzaLock.\n(Protects normal shutdown; does not stop Task Manager or administrators.)");
         desc.setWrapText(true);
-        desc.setStyle("-fx-text-fill: #A69BAD; -fx-font-size: 12.5px; -fx-text-alignment: center;");
+        desc.setStyle("-fx-text-fill: #A69BAD; -fx-font-size: 12px; -fx-text-alignment: center;");
 
         Controls.SecretInput pw = new Controls.SecretInput("Master PIN or password");
         javafx.scene.control.Label err = new javafx.scene.control.Label();
@@ -211,12 +224,22 @@ public final class FilzaLockApp extends Application {
         btns.setAlignment(javafx.geometry.Pos.CENTER);
         javafx.scene.control.Button cancel = new javafx.scene.control.Button("Cancel");
         cancel.getStyleClass().add("btn-secondary");
-        cancel.setOnAction(e -> exitStage.close());
+        cancel.setOnAction(e -> {
+            pw.clear();
+            exitStage.close();
+        });
+        exitStage.setOnHidden(e -> {
+            pw.clear();
+            activeExitStage = null;
+        });
 
         javafx.scene.control.Button exitBtn = new javafx.scene.control.Button("Authorize & Exit");
         exitBtn.getStyleClass().add("btn-danger");
 
         Runnable verifyAndExit = () -> {
+            if (shuttingDown.get()) {
+                return;
+            }
             char[] chars = pw.getChars();
             if (chars.length == 0) {
                 err.setText("Please enter your master PIN or password.");
@@ -224,31 +247,44 @@ public final class FilzaLockApp extends Application {
                 err.setManaged(true);
                 return;
             }
+            pw.clear();
             exitBtn.setDisable(true);
             exitBtn.setText("Verifying...");
-            ctx.getBackgroundExecutor().submit(() -> {
-                boolean ok = ctx.getAuthService().verifyMasterPassword(chars);
-                Platform.runLater(() -> {
-                    if (ok) {
-                        exitStage.close();
-                        shutdown();
-                        Platform.exit();
-                        System.exit(0);
-                    } else {
-                        ctx.getActivityLogService().record(
-                                com.filza.lock.model.ActivityEventType.LOGIN_FAILED,
-                                "App Exit", "", "DENIED",
-                                "Incorrect master PIN/password submitted on exit prompt.");
-                        exitBtn.setDisable(false);
-                        exitBtn.setText("Authorize & Exit");
-                        err.setText("Incorrect master PIN / password. Shutdown blocked.");
-                        err.setVisible(true);
-                        err.setManaged(true);
-                        pw.clear();
-                        pw.focusInput();
+            try {
+                ctx.getBackgroundExecutor().submit(() -> {
+                    com.filza.lock.service.AuthService.AuthResult result;
+                    try {
+                        result = ctx.getAuthService().verifyMasterPasswordRateLimited(chars, "App Exit");
+                    } catch (Throwable t) {
+                        com.filza.lock.security.SensitiveData.wipe(chars);
+                        result = com.filza.lock.service.AuthService.AuthResult.fail(
+                                "Verification error: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
                     }
+                    final var finalRes = result;
+                    Platform.runLater(() -> {
+                        if (finalRes.success()) {
+                            exitStage.close();
+                            shutdown();
+                            Platform.exit();
+                            System.exit(0);
+                        } else {
+                            exitBtn.setDisable(false);
+                            exitBtn.setText("Authorize & Exit");
+                            err.setText(finalRes.errorMessage());
+                            err.setVisible(true);
+                            err.setManaged(true);
+                            pw.focusInput();
+                        }
+                    });
                 });
-            });
+            } catch (java.util.concurrent.RejectedExecutionException rex) {
+                com.filza.lock.security.SensitiveData.wipe(chars);
+                exitBtn.setDisable(false);
+                exitBtn.setText("Authorize & Exit");
+                err.setText("Shutdown executor unavailable.");
+                err.setVisible(true);
+                err.setManaged(true);
+            }
         };
         exitBtn.setOnAction(e -> verifyAndExit.run());
         pw.setOnAction(e -> verifyAndExit.run());
@@ -258,13 +294,13 @@ public final class FilzaLockApp extends Application {
                 com.filza.lock.view.Icons.fill(com.filza.lock.view.Icons.LOCK, 32, com.filza.lock.view.Icons.PURPLE),
                 title, desc, pw, err, btns
         );
-        exitStage.setScene(createStyledScene(box, 440, 290));
+        exitStage.setScene(createStyledScene(box, 460, 310));
         exitStage.show();
         Platform.runLater(pw::focusInput);
     }
 
     private void shutdown() {
-        if (ctx != null) {
+        if (shuttingDown.compareAndSet(false, true) && ctx != null) {
             ctx.close();
         }
     }
