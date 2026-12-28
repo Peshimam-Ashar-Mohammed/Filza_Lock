@@ -137,7 +137,8 @@ public final class DashboardView extends ScrollPane {
                     ctx.getSettingsService().update(new AppSettings(
                             s.startWithWindows(), s.minimizeToTray(), s.autoLockMinutes(),
                             s.notificationsEnabled(), s.theme(), true,
-                            s.maxFailedAttempts(), s.lockoutSeconds(), s.kdfIterations(), s.defaultBackupDirectory()
+                            s.maxFailedAttempts(), s.lockoutSeconds(), s.kdfIterations(),
+                            s.defaultBackupDirectory(), s.requirePasswordToExit()
                     ));
                     refresh();
                 } catch (Exception ex) {

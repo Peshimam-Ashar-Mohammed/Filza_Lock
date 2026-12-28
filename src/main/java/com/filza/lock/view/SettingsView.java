@@ -136,7 +136,8 @@ public final class SettingsView extends BorderPane {
                     s.maxFailedAttempts(),
                     s.lockoutSeconds(),
                     s.kdfIterations(),
-                    s.defaultBackupDirectory()
+                    s.defaultBackupDirectory(),
+                    s.requirePasswordToExit()
             );
             try {
                 ctx.getSettingsService().update(updated);
@@ -217,8 +218,21 @@ public final class SettingsView extends BorderPane {
         AppSettings s = ctx.getSettingsService().getSettings();
         VBox bfCard = new VBox(12);
         bfCard.getStyleClass().add("surface-card");
-        Label t3 = new Label("Failed Login Protection & Session");
+        Label t3 = new Label("Exit Protection, Brute-Force Guard & Session");
         t3.getStyleClass().add("section-title");
+        Controls.ToggleSwitch exitPwToggle = new Controls.ToggleSwitch(s.requirePasswordToExit());
+        exitPwToggle.selectedProperty().addListener((obs, o, n) -> {
+            AppSettings curSettings = ctx.getSettingsService().getSettings();
+            ctx.getSettingsService().update(new AppSettings(
+                    curSettings.startWithWindows(), curSettings.minimizeToTray(), curSettings.autoLockMinutes(),
+                    curSettings.notificationsEnabled(), curSettings.theme(), curSettings.explorerIntegrationEnabled(),
+                    curSettings.maxFailedAttempts(), curSettings.lockoutSeconds(), curSettings.kdfIterations(),
+                    curSettings.defaultBackupDirectory(), n
+            ));
+        });
+        Label exitNote = new Label("Note: Prevents casual quitting from the tray or window close button. Task Manager can still terminate any standard Windows user-mode process.");
+        exitNote.setWrapText(true);
+        exitNote.setStyle("-fx-text-fill: #8E8398; -fx-font-size: 11px;");
         Label bfInfo = new Label("Brute-force lockout triggers after " + s.maxFailedAttempts()
                 + " consecutive failed attempts (base cooldown " + s.lockoutSeconds() + "s, exponential backoff).");
         bfInfo.setWrapText(true);
@@ -226,7 +240,16 @@ public final class SettingsView extends BorderPane {
         Button lockNow = new Button("Lock Session Now");
         lockNow.getStyleClass().add("btn-secondary");
         lockNow.setOnAction(e -> ctx.getAuthService().lockSession(false));
-        bfCard.getChildren().addAll(t3, bfInfo, lockNow);
+        bfCard.getChildren().addAll(
+                t3,
+                settingRow("Require Master PIN / Password to Exit",
+                        "Prompts for your master PIN/password before shutting down FilzaLock.",
+                        exitPwToggle),
+                exitNote,
+                new Separator(),
+                bfInfo,
+                lockNow
+        );
 
         body.getChildren().addAll(pwCard, recCard, bfCard);
     }
@@ -262,7 +285,8 @@ public final class SettingsView extends BorderPane {
             if (f != null) {
                 AppSettings u = new AppSettings(s.startWithWindows(), s.minimizeToTray(), s.autoLockMinutes(),
                         s.notificationsEnabled(), s.theme(), s.explorerIntegrationEnabled(),
-                        s.maxFailedAttempts(), s.lockoutSeconds(), s.kdfIterations(), f.getAbsolutePath());
+                        s.maxFailedAttempts(), s.lockoutSeconds(), s.kdfIterations(), f.getAbsolutePath(),
+                        s.requirePasswordToExit());
                 ctx.getSettingsService().update(u);
                 backupLbl.setText("Current: " + f.getAbsolutePath());
             }
@@ -289,7 +313,8 @@ public final class SettingsView extends BorderPane {
                 AppSettings s = ctx.getSettingsService().getSettings();
                 AppSettings updated = new AppSettings(s.startWithWindows(), s.minimizeToTray(),
                         s.autoLockMinutes(), s.notificationsEnabled(), s.theme(), n,
-                        s.maxFailedAttempts(), s.lockoutSeconds(), s.kdfIterations(), s.defaultBackupDirectory());
+                        s.maxFailedAttempts(), s.lockoutSeconds(), s.kdfIterations(), s.defaultBackupDirectory(),
+                        s.requirePasswordToExit());
                 ctx.getSettingsService().update(updated);
                 statusLbl.setText(ctx.getExplorerService().getStatusSummary());
             } catch (Exception ex) {

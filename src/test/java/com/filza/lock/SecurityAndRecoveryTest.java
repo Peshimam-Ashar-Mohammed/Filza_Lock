@@ -47,6 +47,18 @@ class SecurityAndRecoveryTest {
     }
 
     @Test
+    void cliArgsPreservesDoubleSpacesInExplorerPaths() {
+        var args = com.filza.lock.app.CliArgs.parse(new String[]{
+                "--action=view",
+                "--path=\"C:\\Users\\HP\\Desktop\\ALL SUBJECTS\\.Random  Certificates.flzdata\""
+        });
+        assertTrue(args.isExplorerAction());
+        assertEquals("view", args.action());
+        assertEquals("C:\\Users\\HP\\Desktop\\ALL SUBJECTS\\.Random  Certificates.flzdata",
+                args.targetPath().toString());
+    }
+
+    @Test
     void recoveryKeyUniquenessNormalizationAndRotation() {
         PasswordHasher hasher = new PasswordHasher(20_000);
         RecoveryKeyService rks = new RecoveryKeyService(hasher);

@@ -37,7 +37,8 @@ public final class SettingsRepository {
                 getInt(map, "max_failed_attempts", d.maxFailedAttempts()),
                 getInt(map, "lockout_seconds", d.lockoutSeconds()),
                 getInt(map, "kdf_iterations", d.kdfIterations()),
-                map.getOrDefault("default_backup_dir", d.defaultBackupDirectory())
+                map.getOrDefault("default_backup_dir", d.defaultBackupDirectory()),
+                getBool(map, "require_password_to_exit", d.requirePasswordToExit())
         );
     }
 
@@ -53,6 +54,7 @@ public final class SettingsRepository {
             put(conn, "lockout_seconds", String.valueOf(settings.lockoutSeconds()));
             put(conn, "kdf_iterations", String.valueOf(settings.kdfIterations()));
             put(conn, "default_backup_dir", settings.defaultBackupDirectory() != null ? settings.defaultBackupDirectory() : "");
+            put(conn, "require_password_to_exit", String.valueOf(settings.requirePasswordToExit()));
         });
     }
 
