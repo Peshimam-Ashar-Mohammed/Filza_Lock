@@ -132,6 +132,7 @@ public final class ChunkedStreamCipher {
                 out.flush();
             }
 
+            syncFileDurably(tempFile);
             atomicMove(tempFile, targetBlob);
             return new EncryptResult(totalPlain, totalEncrypted, CryptoUtils.toHex(sha256.digest()));
         } catch (Throwable t) {
@@ -154,6 +155,9 @@ public final class ChunkedStreamCipher {
             AtomicBoolean cancelled,
             LongConsumer progressBytes
     ) throws IOException {
+        if (targetFile != null && Files.exists(targetFile)) {
+            throw new IOException("Refusing to overwrite existing destination file: " + targetFile);
+        }
         Path tempFile = targetFile != null
                 ? targetFile.resolveSibling(targetFile.getFileName() + ".tmp." + UUID.randomUUID())
                 : null;
@@ -254,6 +258,7 @@ public final class ChunkedStreamCipher {
             }
 
             if (tempFile != null && targetFile != null) {
+                syncFileDurably(tempFile);
                 atomicMove(tempFile, targetFile);
             }
             return new DecryptResult(totalDecrypted, actualHash);
@@ -297,6 +302,16 @@ public final class ChunkedStreamCipher {
         buf.putLong(uuid.getMostSignificantBits());
         buf.putLong(uuid.getLeastSignificantBits());
         return buf.array();
+    }
+
+    public static void syncFileDurably(Path path) {
+        if (path == null || !Files.exists(path)) return;
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
+                path, java.nio.file.StandardOpenOption.WRITE)) {
+            ch.force(true);
+        } catch (IOException | UnsupportedOperationException ignored) {
+            // Some virtual filesystems do not support fsync; atomic rename still proceeds safely.
+        }
     }
 
     static void atomicMove(Path source, Path target) throws IOException {

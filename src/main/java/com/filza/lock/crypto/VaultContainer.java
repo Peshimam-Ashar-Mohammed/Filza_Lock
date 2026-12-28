@@ -155,14 +155,49 @@ public final class VaultContainer {
         }
     }
 
+    public record HeaderLoadResult(VaultHeader header, boolean recoveredFromBackup, String warning) {}
+
     public static VaultHeader readHeader(Path vaultDir) throws IOException {
+        return readHeaderWithFallback(vaultDir).header();
+    }
+
+    public static HeaderLoadResult readHeaderWithFallback(Path vaultDir) throws IOException {
         Path meta = vaultDir.resolve(META_FILE);
-        if (!Files.exists(meta)) {
-            throw new IOException("Vault metadata file not found: " + meta);
+        Path backup = vaultDir.resolve(META_BACKUP_FILE);
+        IOException primaryFailure = null;
+        if (Files.exists(meta)) {
+            try {
+                return new HeaderLoadResult(parseAndValidateHeader(meta), false, null);
+            } catch (Exception e) {
+                primaryFailure = new IOException("Primary vault metadata damaged: " + e.getMessage(), e);
+            }
         }
-        VaultHeader header = MAPPER.readValue(meta.toFile(), VaultHeader.class);
-        if (!MAGIC.equals(header.magic) || header.formatVersion != FORMAT_VERSION) {
+        if (Files.exists(backup)) {
+            try {
+                VaultHeader recovered = parseAndValidateHeader(backup);
+                return new HeaderLoadResult(recovered, true,
+                        "Primary vault.flmeta was damaged/missing; recovered validated header from vault.flmeta.bak.");
+            } catch (Exception be) {
+                throw new VaultCryptoException("Both primary vault.flmeta and backup vault.flmeta.bak are damaged or invalid.", be);
+            }
+        }
+        if (primaryFailure != null) {
+            throw new VaultCryptoException(primaryFailure.getMessage(), primaryFailure);
+        }
+        throw new IOException("Vault metadata file not found: " + meta);
+    }
+
+    private static VaultHeader parseAndValidateHeader(Path file) throws IOException {
+        VaultHeader header = MAPPER.readValue(file.toFile(), VaultHeader.class);
+        if (header == null || !MAGIC.equals(header.magic) || header.formatVersion != FORMAT_VERSION) {
             throw new VaultCryptoException("Invalid or unsupported vault format");
+        }
+        if (header.vaultId == null || header.vaultId.isBlank()
+                || header.passwordSalt == null || header.wrappedKeyByPassword == null
+                || header.recoverySalt == null || header.wrappedKeyByRecovery == null
+                || header.manifestNonce == null || header.encryptedManifest == null
+                || header.kdfIterations < 10_000) {
+            throw new VaultCryptoException("Vault header is missing required cryptographic fields");
         }
         return header;
     }
@@ -205,12 +240,18 @@ public final class VaultContainer {
         byte[] pwSalt = CryptoUtils.randomBytes(PasswordHasher.SALT_BYTES);
         byte[] pwKey = PasswordHasher.deriveKey(newPassword, pwSalt, kdfIterations, CryptoUtils.KEY_BYTES * 8);
         try {
-            VaultHeader h = vault.getHeader();
-            h.kdfIterations = kdfIterations;
-            h.passwordSalt = Base64.getEncoder().encodeToString(pwSalt);
-            h.wrappedKeyByPassword = CryptoUtils.wrapKey(pwKey, vault.getMasterVaultKey(), aad("pwkey", h.vaultId));
-            h.updatedAtEpochMs = Instant.now().toEpochMilli();
-            writeHeaderAtomically(vault.getVaultDir(), h);
+            VaultHeader staged = copyHeader(vault.getHeader());
+            staged.kdfIterations = kdfIterations;
+            staged.passwordSalt = Base64.getEncoder().encodeToString(pwSalt);
+            staged.wrappedKeyByPassword = CryptoUtils.wrapKey(pwKey, vault.getMasterVaultKey(), aad("pwkey", staged.vaultId));
+            staged.updatedAtEpochMs = Instant.now().toEpochMilli();
+            writeHeaderAtomically(vault.getVaultDir(), staged);
+            // Only mutate live header AFTER durable atomic commit succeeds
+            VaultHeader live = vault.getHeader();
+            live.kdfIterations = staged.kdfIterations;
+            live.passwordSalt = staged.passwordSalt;
+            live.wrappedKeyByPassword = staged.wrappedKeyByPassword;
+            live.updatedAtEpochMs = staged.updatedAtEpochMs;
         } finally {
             SensitiveData.wipe(pwKey);
         }
@@ -223,18 +264,44 @@ public final class VaultContainer {
     ) throws IOException {
         byte[] recSalt = CryptoUtils.randomBytes(PasswordHasher.SALT_BYTES);
         char[] normalized = RecoveryKeyService.normalize(newRecoveryKey);
-        VaultHeader h = vault.getHeader();
-        byte[] recKey = PasswordHasher.deriveKey(normalized, recSalt, h.kdfIterations, CryptoUtils.KEY_BYTES * 8);
+        VaultHeader staged = copyHeader(vault.getHeader());
+        byte[] recKey = PasswordHasher.deriveKey(normalized, recSalt, staged.kdfIterations, CryptoUtils.KEY_BYTES * 8);
         try {
-            h.recoverySalt = Base64.getEncoder().encodeToString(recSalt);
-            h.wrappedKeyByRecovery = CryptoUtils.wrapKey(recKey, vault.getMasterVaultKey(), aad("reckey", h.vaultId));
-            h.recoveryKeyVerifier = recoveryKeyService.hashRecoveryKey(newRecoveryKey);
-            h.updatedAtEpochMs = Instant.now().toEpochMilli();
-            writeHeaderAtomically(vault.getVaultDir(), h);
+            staged.recoverySalt = Base64.getEncoder().encodeToString(recSalt);
+            staged.wrappedKeyByRecovery = CryptoUtils.wrapKey(recKey, vault.getMasterVaultKey(), aad("reckey", staged.vaultId));
+            staged.recoveryKeyVerifier = recoveryKeyService.hashRecoveryKey(newRecoveryKey);
+            staged.updatedAtEpochMs = Instant.now().toEpochMilli();
+            writeHeaderAtomically(vault.getVaultDir(), staged);
+            // Only mutate live header AFTER durable atomic commit succeeds
+            VaultHeader live = vault.getHeader();
+            live.recoverySalt = staged.recoverySalt;
+            live.wrappedKeyByRecovery = staged.wrappedKeyByRecovery;
+            live.recoveryKeyVerifier = staged.recoveryKeyVerifier;
+            live.updatedAtEpochMs = staged.updatedAtEpochMs;
         } finally {
             SensitiveData.wipe(recKey);
             SensitiveData.wipe(normalized);
         }
+    }
+
+    private static VaultHeader copyHeader(VaultHeader src) {
+        VaultHeader c = new VaultHeader();
+        c.magic = src.magic;
+        c.formatVersion = src.formatVersion;
+        c.vaultId = src.vaultId;
+        c.name = src.name;
+        c.kdfAlgorithm = src.kdfAlgorithm;
+        c.kdfIterations = src.kdfIterations;
+        c.passwordSalt = src.passwordSalt;
+        c.wrappedKeyByPassword = src.wrappedKeyByPassword;
+        c.recoverySalt = src.recoverySalt;
+        c.wrappedKeyByRecovery = src.wrappedKeyByRecovery;
+        c.recoveryKeyVerifier = src.recoveryKeyVerifier;
+        c.manifestNonce = src.manifestNonce;
+        c.encryptedManifest = src.encryptedManifest;
+        c.createdAtEpochMs = src.createdAtEpochMs;
+        c.updatedAtEpochMs = src.updatedAtEpochMs;
+        return c;
     }
 
     private static void encryptManifestInto(VaultHeader header, byte[] mvk, List<VaultEntry> entries) throws IOException {
@@ -292,10 +359,18 @@ public final class VaultContainer {
         Path temp = vaultDir.resolve(META_FILE + ".tmp." + UUID.randomUUID());
         byte[] bytes = MAPPER.writeValueAsBytes(header);
         Files.write(temp, bytes);
-        if (Files.exists(meta)) {
-            Files.copy(meta, backup, StandardCopyOption.REPLACE_EXISTING);
-        }
+        ChunkedStreamCipher.syncFileDurably(temp);
+
+        // Validate staged bytes before replacing primary
+        parseAndValidateHeader(temp);
         ChunkedStreamCipher.atomicMove(temp, meta);
+
+        // Synchronize vault.flmeta.bak with the newly validated latest committed header
+        // so fallback recovery never reverts to a stale pre-import manifest!
+        Path bakTemp = vaultDir.resolve(META_BACKUP_FILE + ".tmp." + UUID.randomUUID());
+        Files.copy(meta, bakTemp, StandardCopyOption.REPLACE_EXISTING);
+        ChunkedStreamCipher.syncFileDurably(bakTemp);
+        ChunkedStreamCipher.atomicMove(bakTemp, backup);
     }
 
     private static byte[] aad(String purpose, String vaultId) {

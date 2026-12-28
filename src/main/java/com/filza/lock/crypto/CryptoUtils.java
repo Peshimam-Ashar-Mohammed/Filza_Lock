@@ -12,11 +12,19 @@ import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Low-level AES-256-GCM cryptographic primitives with nonce uniqueness tracking.
+ * Low-level AES-256-GCM cryptographic primitives.
+ *
+ * Nonce uniqueness & NIST SP 800-38D notes:
+ * - Each encryption generates a fresh 96-bit random base nonce from {@link SecureRandom}.
+ * - An in-memory cache cannot guarantee uniqueness across restarts, so we intentionally do NOT
+ *   rely on an ephemeral nonce set.
+ * - For random 96-bit nonces under a single 256-bit key, NIST SP 800-38D bounds total invocations
+ *   below 2^32 (where collision probability remains <= 2^-32).
+ * - Within a single chunked file, {@link #deriveChunkNonce(byte[], long)} XORs the strictly
+ *   monotonic 64-bit chunk index into the trailing 8 bytes of the file's random base nonce,
+ *   guaranteeing zero intra-file collisions up to {@link #MAX_CHUNKS_PER_FILE}.
  */
 public final class CryptoUtils {
     public static final String CIPHER_TRANSFORMATION = "AES/GCM/NoPadding";
@@ -25,8 +33,12 @@ public final class CryptoUtils {
     public static final int TAG_BITS = 128;
     public static final int TAG_BYTES = 16;
 
+    /**
+     * Conservative cap on chunks per encrypted file (2^28 chunks * 64 KiB = 16 TiB max file).
+     */
+    public static final long MAX_CHUNKS_PER_FILE = 1L << 28;
+
     private static final SecureRandom RANDOM = new SecureRandom();
-    private static final Set<String> RECENT_NONCES = ConcurrentHashMap.newKeySet();
 
     private CryptoUtils() {}
 
@@ -36,18 +48,11 @@ public final class CryptoUtils {
         return out;
     }
 
+    /**
+     * Generates a fresh 96-bit random GCM nonce using {@link SecureRandom}.
+     */
     public static byte[] generateNonce() {
-        for (int attempt = 0; attempt < 10; attempt++) {
-            byte[] nonce = randomBytes(NONCE_BYTES);
-            String marker = Base64.getEncoder().encodeToString(nonce);
-            if (RECENT_NONCES.add(marker)) {
-                if (RECENT_NONCES.size() > 100_000) {
-                    RECENT_NONCES.clear();
-                }
-                return nonce;
-            }
-        }
-        throw new IllegalStateException("Unable to generate a unique GCM nonce");
+        return randomBytes(NONCE_BYTES);
     }
 
     /**
@@ -58,8 +63,8 @@ public final class CryptoUtils {
         if (baseNonce == null || baseNonce.length != NONCE_BYTES) {
             throw new IllegalArgumentException("Base nonce must be " + NONCE_BYTES + " bytes");
         }
-        if (chunkIndex < 0) {
-            throw new IllegalArgumentException("Chunk index must be non-negative");
+        if (chunkIndex < 0 || chunkIndex >= MAX_CHUNKS_PER_FILE) {
+            throw new IllegalArgumentException("Chunk index out of safe bounds: " + chunkIndex);
         }
         byte[] out = Arrays.copyOf(baseNonce, NONCE_BYTES);
         ByteBuffer idxBuf = ByteBuffer.allocate(8).putLong(chunkIndex);
